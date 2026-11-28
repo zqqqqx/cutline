@@ -3131,7 +3131,7 @@ impl App {
                         self.roto_watch(ctx);
                     } else if self.player_max {
                         self.player_max = false
-                    } else {
+                    } else if !self.clear_key() {
                         self.select_only(None)
                     }
                 }

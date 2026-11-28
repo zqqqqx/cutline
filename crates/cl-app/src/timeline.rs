@@ -3389,6 +3389,12 @@ impl App {
             && self.project.find_clip(clip).is_some_and(|(_, c)| c.keyframes.times().iter().any(|k| (k.0 - t.0).abs() < 1000));
         ok.then_some((clip, t))
     }
+    /// Esc: drop the keyframe selection first, the clip stays selected; `false` = none was selected
+    pub(crate) fn clear_key(&mut self) -> bool {
+        let had = self.selected_key().is_some();
+        self.timeline.key = None;
+        had
+    }
     /// Select the keyframe at `t` of `clip`; the playhead goes onto it, so the inspector edits it
     fn select_key(&mut self, clip: ClipId, t: Time) {
         self.select_only(Some(clip));
@@ -6045,9 +6051,15 @@ mod tests {
         assert_eq!(clip(&app).unwrap().keyframes.times(), vec![s(3.0), s(4.0)]);
         assert_eq!(undos(&app), 2);
 
-        // Esc drops the keyframe selection
+        // Esc (the timeline alone, and the app's „escape“ action) drops only the keyframe selection,
+        // a second Esc the clip
         assert!(app.selected_key().is_some());
         step(&mut app, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
         assert_eq!(app.timeline.key, None);
+        app.select_key(id, s(3.0));
+        app.run_action(&ctx, "escape");
+        assert_eq!((app.selected_key(), app.selection()), (None, vec![id]), "clip stays selected");
+        app.run_action(&ctx, "escape");
+        assert!(app.selection().is_empty());
     }
 }
