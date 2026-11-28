@@ -559,7 +559,14 @@ impl App {
                     .map(|c| {
                         let mut n = c.clone();
                         if let ClipContent::Text(s) = &mut n.content {
-                            s.text = s.text.replace(&q, &rep);
+                            // one hit at a time (from the back): the colored parts between them stay
+                            let hits: Vec<usize> = s.text.match_indices(&q).map(|m| m.0).collect();
+                            for at in hits.into_iter().rev() {
+                                let mut t = s.text.clone();
+                                t.replace_range(at..at + q.len(), &rep);
+                                let cursor = t[..at + rep.len()].chars().count();
+                                s.set_text(t, Some(cursor));
+                            }
                         }
                         EditOp::ReplaceClip { clip: n }
                     })
@@ -582,7 +589,12 @@ impl App {
                     let ops: Vec<EditOp> = items
                         .iter()
                         .map(|c| {
-                            let n = self.caption_clip(&text_of(c), c.start, c.duration, karaoke_words(c));
+                            let mut n = self.caption_clip(&text_of(c), c.start, c.duration, karaoke_words(c));
+                            if let (ClipContent::Text(old), ClipContent::Text(s)) = (&c.content, &mut n.content) {
+                                let text = std::mem::replace(&mut s.text, old.text.clone());
+                                s.colors = old.colors.clone();
+                                s.set_text(text, None);
+                            }
                             let mut c2 = c.clone();
                             c2.content = n.content;
                             c2.transform = n.transform;
@@ -675,7 +687,13 @@ impl App {
                                             let mut words = karaoke_words(c);
                                             words.extend(karaoke_words(n).into_iter().map(|w| w + (n.start - c.start)));
                                             if let ClipContent::Text(s) = &mut m.content {
+                                                let mut colors = s.char_colors();
+                                                colors.push(None);
+                                                if let ClipContent::Text(next) = &n.content {
+                                                    colors.extend(next.char_colors());
+                                                }
                                                 s.text = format!("{} {}", text, text_of(n));
+                                                s.set_char_colors(&colors);
                                                 if let Some(k) = &mut s.karaoke {
                                                     k.words = words;
                                                 }
@@ -699,8 +717,12 @@ impl App {
                                         ops.push(EditOp::SetClipTiming { clip: c.id, start: c.start, duration: Time::from_secs_f64(d), source_in: c.source_in });
                                     }
                                     let id = egui::Id::new(("cap-text", c.id));
-                                    let mut buf = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| text.clone());
-                                    let r = ui.add(egui::TextEdit::singleline(&mut buf).id(id.with("edit")).desired_width(f32::INFINITY).frame(false));
+                                    // a whole style, so its colored parts move along with every keystroke
+                                    let mut edit = ui.data_mut(|d| d.get_temp::<TextStyle>(id)).unwrap_or_else(|| style_of(c));
+                                    let mut buf = edit.text.clone();
+                                    let out = egui::TextEdit::singleline(&mut buf).id(id.with("edit")).desired_width(f32::INFINITY).frame(false).show(ui);
+                                    let r = out.response;
+                                    edit.set_text(buf, out.cursor_range.map(|c| c.primary.ccursor.index));
                                     if r.has_focus() {
                                         editing_now = Some(c.id);
                                     }
@@ -713,21 +735,21 @@ impl App {
                                         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), r.id) {
                                             let all = egui::text::CCursorRange::two(
                                                 egui::text::CCursor::new(0),
-                                                egui::text::CCursor::new(buf.chars().count()),
+                                                egui::text::CCursor::new(edit.text.chars().count()),
                                             );
                                             state.cursor.set_char_range(Some(all));
                                             state.store(ui.ctx(), r.id);
                                         }
                                     }
                                     if r.changed() {
-                                        ui.data_mut(|d| d.insert_temp(id, buf.clone()));
+                                        ui.data_mut(|d| d.insert_temp(id, edit.clone()));
                                     }
                                     if r.lost_focus() {
-                                        ui.data_mut(|d| d.remove::<String>(id));
-                                        if buf != text {
+                                        ui.data_mut(|d| d.remove::<TextStyle>(id));
+                                        if edit.text != text {
                                             let mut n = c.clone();
                                             if let ClipContent::Text(s) = &mut n.content {
-                                                s.text = buf;
+                                                (s.text, s.colors) = (edit.text, edit.colors);
                                             }
                                             ops.insert(at, EditOp::ReplaceClip { clip: n });
                                         }
@@ -746,11 +768,11 @@ impl App {
         // The edited row is gone from view: keep its text as if the field had lost focus
         if let Some(e) = editing.filter(|e| editing_now != Some(*e)) {
             let tid = egui::Id::new(("cap-text", e));
-            if let Some(buf) = ctx.data_mut(|d| d.get_temp::<String>(tid)) {
-                ctx.data_mut(|d| d.remove::<String>(tid));
-                if let Some(mut n) = self.project.find_clip(e).map(|(_, c)| c.clone()).filter(|c| text_of(c) != buf) {
+            if let Some(edit) = ctx.data_mut(|d| d.get_temp::<TextStyle>(tid)) {
+                ctx.data_mut(|d| d.remove::<TextStyle>(tid));
+                if let Some(mut n) = self.project.find_clip(e).map(|(_, c)| c.clone()).filter(|c| text_of(c) != edit.text) {
                     if let ClipContent::Text(s) = &mut n.content {
-                        s.text = buf;
+                        (s.text, s.colors) = (edit.text, edit.colors);
                     }
                     ops.push(EditOp::ReplaceClip { clip: n });
                 }
@@ -882,6 +904,13 @@ fn karaoke_words(c: &Clip) -> Vec<Time> {
     match &c.content {
         ClipContent::Text(TextStyle { text, karaoke: Some(k), .. }) => k.starts(text, c.duration),
         _ => Vec::new(),
+    }
+}
+
+fn style_of(c: &Clip) -> TextStyle {
+    match &c.content {
+        ClipContent::Text(s) => s.clone(),
+        _ => TextStyle { text: String::new(), ..Default::default() },
     }
 }
 

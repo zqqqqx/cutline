@@ -37,6 +37,7 @@ impl Preset {
         let text = match &c.content {
             ClipContent::Text(t) => Some(TextStyle {
                 text: String::new(),
+                colors: Vec::new(),
                 ..t.clone()
             }),
             _ => None,
@@ -60,8 +61,8 @@ impl Preset {
         c.opacity = self.opacity;
         c.audio = self.audio.clone();
         if let (ClipContent::Text(t), Some(s)) = (&mut c.content, &self.text) {
-            let text = std::mem::take(&mut t.text);
-            *t = TextStyle { text, ..s.clone() };
+            let (text, colors) = (std::mem::take(&mut t.text), std::mem::take(&mut t.colors));
+            *t = TextStyle { text, colors, ..s.clone() };
         }
     }
 

@@ -80,13 +80,20 @@ pub fn propagate(p: &Project, orig: &Clip, edited: &Clip, selection: &[ClipId]) 
     };
     let mut changes = Vec::new();
     diff(&a, &b, &mut Vec::new(), &mut changes);
+    // colored parts belong to one text: carried over below, to clips with the same text only
+    let colors = |c: &Clip| match &c.content {
+        ClipContent::Text(s) => s.colors.clone(),
+        _ => Vec::new(),
+    };
+    let recolored = colors(orig) != colors(edited);
     // Never carry over the source of a media clip
     changes.retain(|(path, _)| {
         !path.first().is_some_and(|k| OWN.contains(&k.as_str()))
+            && path.join("/") != "content/Text/colors"
             && !(path.first().map(String::as_str) == Some("content")
                 && path.get(1).map(String::as_str) == Some("Media"))
     });
-    if changes.is_empty() {
+    if changes.is_empty() && !recolored {
         return Vec::new();
     }
     let mut ops = Vec::new();
@@ -94,14 +101,21 @@ pub fn propagate(p: &Project, orig: &Clip, edited: &Clip, selection: &[ClipId]) 
         let Ok(mut v) = to_value(o) else {
             continue;
         };
-        let mut any = false;
+        let mut any = recolored;
         for (path, val) in &changes {
             any |= set_path(&mut v, path, val.clone());
         }
         if !any {
             continue;
         }
-        if let Ok(n) = serde_json::from_value::<Clip>(v) {
+        if let Ok(mut n) = serde_json::from_value::<Clip>(v) {
+            if let (ClipContent::Text(s), ClipContent::Text(old), ClipContent::Text(e)) = (&mut n.content, &o.content, &edited.content) {
+                let text = std::mem::replace(&mut s.text, old.text.clone());
+                s.set_text(text, None);
+                if recolored && s.text == e.text {
+                    s.colors = e.colors.clone();
+                }
+            }
             if n != *o {
                 ops.push(EditOp::ReplaceClip { clip: n });
             }
@@ -158,6 +172,51 @@ mod tests {
             panic!()
         };
         assert_eq!(s.text, "b", "text stays if it was not changed");
+    }
+
+    /// Colored parts go to clips with the same text only (also when they are taken away); a
+    /// changed text color reaches all clips and leaves their parts alone.
+    #[test]
+    fn colored_parts_stay_with_their_text() {
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let mk = |text: &str, at: f64| {
+            let mut s = TextStyle { text: text.into(), ..Default::default() };
+            s.color_chars(0..1, Some(blue));
+            Clip::new(ClipContent::Text(s), Time::from_secs_f64(at), Time::from_secs_f64(1.0))
+        };
+        let mut p = Project::new("t");
+        let mut t = Track::new(TrackKind::Text);
+        t.clips = vec![mk("same", 0.0), mk("same", 2.0), mk("other", 4.0)];
+        let (a, ids) = (t.clips[0].clone(), t.clips.iter().map(|c| c.id).collect::<Vec<_>>());
+        p.timeline.tracks.push(t);
+        let run = |f: &dyn Fn(&mut TextStyle)| {
+            let mut e = a.clone();
+            if let ClipContent::Text(s) = &mut e.content {
+                f(s);
+            }
+            let mut q = p.clone();
+            for op in propagate(&p, &a, &e, &ids) {
+                let EditOp::ReplaceClip { clip } = op else { panic!() };
+                *q.timeline.tracks[0].clips.iter_mut().find(|c| c.id == clip.id).unwrap() = clip.clone();
+            }
+            let style = |i: usize| match &q.timeline.tracks[0].clips[i].content {
+                ClipContent::Text(s) => s.clone(),
+                _ => panic!(),
+            };
+            (style(1), style(2))
+        };
+        let part = |start, end, color| vec![ColorRange { start, end, color }];
+        let (same, other) = run(&|s| s.color_chars(0..4, Some(red)));
+        assert_eq!((same.colors, other.colors), (part(0, 4, red), part(0, 1, blue)));
+        let (same, other) = run(&|s| s.colors.clear());
+        assert_eq!((same.colors, other.colors), (vec![], part(0, 1, blue)));
+        let (same, other) = run(&|s| s.color = red);
+        assert_eq!((same.color, same.colors), (red, part(0, 1, blue)));
+        assert_eq!((other.color, other.colors), (red, part(0, 1, blue)));
+        // a new text goes to all clips as before, with its parts
+        let (same, other) = run(&|s| s.set_text("Xsame".into(), Some(1)));
+        assert_eq!((same.text.as_str(), same.colors), ("Xsame", part(1, 2, blue)));
+        assert_eq!((other.text.as_str(), other.colors), ("Xsame", part(1, 2, blue)));
     }
 
     /// The crop is missing from the JSON when empty: setting, changing and resetting still

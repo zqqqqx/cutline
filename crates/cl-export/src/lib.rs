@@ -1750,8 +1750,9 @@ pub fn spawn_audio_preview(
 
 /// Timeline audio in the range `from..to` (at most up to the project end) as f32le stereo at
 /// `rate` Hz on stdout (preview playback in windows). Only the clips touching the
-/// range are mixed; every clip is computed from its start, so a section sounds
-/// sample-identical to the same section of a longer mix.
+/// range are mixed. A plain clip is read from close before the range (see [`graph::lead_skip`]),
+/// not from its start: deep in a long clip the first sound otherwise waits for the whole file
+/// up to there. Clips with speed or audio processing are still computed from their start.
 pub fn spawn_audio_window(
     p: &Project,
     from: Time,
@@ -1828,7 +1829,7 @@ pub fn spawn_audio_window_tempo(
 /// individually ([`audio_readable`]). With very many clips (dense cutting) clips of
 /// the same file share one input so command line and startup stay small.
 fn audio_window_graph(p: &Project, from: Time, end: Time) -> Result<(Vec<String>, Vec<String>, String)> {
-    let mut o = graph::AudioOpts { wait_probe: false, limiter: true, lead: false, shared: false, skip_bad: true };
+    let mut o = graph::AudioOpts { wait_probe: false, limiter: true, lead: true, shared: false, skip_bad: true };
     loop {
         let (mut inputs, mut graph, mut n) = (Vec::new(), Vec::new(), 0);
         let label = graph::audio_part(p, from, end, &mut inputs, &mut n, &mut graph, o);
@@ -4631,6 +4632,33 @@ mod tests {
         assert_eq!(of[0], of[3]);
         assert_ne!(of[0], of[2]);
         assert_eq!(groups[of[0]], (0, 10.0, 13.0));
+    }
+
+    /// Play deep in a long clip: the audio input jumps close to the window instead of reading the
+    /// file from the clip start (first sound took 10 s and more, the picture started without it).
+    #[test]
+    fn audio_window_reads_a_long_clip_from_close_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        std::fs::write(&path, b"x").unwrap();
+        let s = Time::from_secs_f64;
+        let m = MediaRef { id: MediaId::new(), path, kind: MediaKind::Audio, duration: s(1200.0), width: 0, height: 0, fps: None, has_audio: true, audio_streams: 1, video_codec: None, audio_codec: None, has_alpha: false };
+        let mut p = Project::new("T");
+        let mut c = Clip::new(ClipContent::Media { media: m.id, kind: m.kind }, s(100.0), s(1000.0));
+        c.source_in = s(50.0);
+        let mut t = Track::new(TrackKind::Audio);
+        t.clips.push(c);
+        p.timeline.tracks.push(t);
+        p.media.push(m);
+        let ss = |p: &Project| {
+            let (inputs, _, _) = audio_window_graph(p, s(900.5), s(906.5)).unwrap();
+            inputs[inputs.iter().position(|a| a == "-ss").unwrap() + 1].parse::<f64>().unwrap()
+        };
+        // 800.5 s into the clip: 799 s skipped, source 50 + 799
+        assert_eq!(ss(&p), 849.0);
+        // processing with memory is computed from the clip start
+        p.timeline.tracks[0].clips[0].audio.reverb = 0.5;
+        assert_eq!(ss(&p), 50.0);
     }
 
     #[test]

@@ -71,6 +71,14 @@ enum Drag {
         handle: AudioHandle,
         value: f32,
     },
+    /// Keyframe diamond: keys at `from` (relative to the clip start) shown at `to`;
+    /// `grab` = pointer time − key time at the press
+    Key {
+        clip: ClipId,
+        from: Time,
+        to: Time,
+        grab: f64,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -222,6 +230,50 @@ fn drop_time(t: f64, snapped: bool, fps: Rational) -> Time {
     } else {
         t.snap_to_frame(fps)
     }
+}
+
+/// Keyframe diamond: radius and distance of its centre above the clip bottom
+const KEY_R: f32 = 6.0;
+const KEY_Y: f32 = 8.0;
+
+/// Keyframe diamond under `p` (closest one, hit area 16 × 18 px): index into `keys` (centres)
+fn key_at(keys: &[Pos2], p: Pos2) -> Option<usize> {
+    keys.iter()
+        .enumerate()
+        .filter(|(_, k)| (k.x - p.x).abs() <= KEY_R + 2.0 && (k.y - p.y).abs() <= KEY_R + 3.0)
+        .min_by(|a, b| (a.1.x - p.x).abs().total_cmp(&(b.1.x - p.x).abs()))
+        .map(|(i, _)| i)
+}
+
+/// Keyframes without the keys at `t` (every property)
+fn remove_keys_at(k: &Keyframes, t: Time) -> Keyframes {
+    let mut out = k.clone();
+    let props: Vec<Prop> = out.0.keys().copied().collect();
+    for p in props {
+        out.remove(p, t);
+    }
+    out
+}
+
+/// Keyframes with the keys at `from` moved to `to` (every property); a key of the same
+/// property already at `to` is replaced by the moved one
+fn move_keys(k: &Keyframes, from: Time, to: Time) -> Keyframes {
+    let near = |a: Time, b: Time| (a.0 - b.0).abs() < 1000;
+    let mut out = k.clone();
+    if near(from, to) {
+        return out;
+    }
+    for list in out.0.values_mut() {
+        let Some(i) = list.iter().position(|x| near(x.t, from)) else {
+            continue;
+        };
+        let mut moved = list.remove(i);
+        moved.t = to;
+        list.retain(|x| !near(x.t, to));
+        list.push(moved);
+        list.sort_by_key(|x| x.t);
+    }
+    out
 }
 
 /// New starts of a dragged selection (clip, start s) when the clip `grab` lands at `to`: one exact
@@ -994,6 +1046,8 @@ pub struct TimelineState {
     reveal: Option<(TrackId, f64, f32)>,
     /// Time (egui) of the last frame
     now: f64,
+    /// Keyframe selected in the timeline: (clip, time relative to the clip start)
+    key: Option<(ClipId, Time)>,
 }
 
 impl TimelineState {
@@ -1067,6 +1121,7 @@ impl Default for TimelineState {
             motion: Motion::default(),
             reveal: None,
             now: 0.0,
+            key: None,
         }
     }
 }
@@ -1802,6 +1857,26 @@ impl App {
             }
             None
         };
+        // keyframe diamonds of the single selected clip: (time relative to the clip, centre)
+        if self.selected_key().is_none() {
+            self.timeline.key = None;
+        }
+        let key_clip = self.selected.filter(|_| self.sel_extra.is_empty()).and_then(|id| clip_body(id));
+        let keys: Vec<(Time, Pos2)> = key_clip.as_ref().map_or(Vec::new(), |(body, c)| {
+            let s = c.start.as_secs_f64();
+            c.keyframes
+                .times()
+                .into_iter()
+                .map(|kt| (kt, pos2(tx(s + kt.as_secs_f64()), body.bottom() - KEY_Y)))
+                .filter(|(_, k)| k.x >= body.left() && k.x <= body.right())
+                .collect()
+        });
+        let key_centres: Vec<Pos2> = keys.iter().map(|k| k.1).collect();
+        let key_hit = |p: Pos2| -> Option<(ClipId, Time)> {
+            let (_, c) = key_clip.as_ref()?;
+            key_at(&key_centres, p).map(|i| (c.id, keys[i].0))
+        };
+        let key_hover = resp.hover_pos().and_then(key_hit).map(|k| k.1);
         let audio_hit = |p: Pos2| -> Option<(ClipId, AudioHandle, f32)> {
             // fade handles sit in the top corners and take precedence over trimming at the edge there
             let (id, edge, _) = hit(p)?;
@@ -1824,7 +1899,9 @@ impl App {
         };
 
         if let Some(p) = resp.hover_pos() {
-            if let Some((_, h, _)) = audio_hit(p) {
+            if key_hover.is_some() || matches!(self.timeline.drag, Drag::Key { .. }) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            } else if let Some((_, h, _)) = audio_hit(p) {
                 ui.ctx().set_cursor_icon(if h == AudioHandle::Volume {
                     egui::CursorIcon::ResizeVertical
                 } else {
@@ -1840,6 +1917,8 @@ impl App {
         // a click in the timeline ends text input (otherwise Del lands in the text field)
         if resp.clicked() || resp.secondary_clicked() || resp.drag_started() {
             crate::app::release_text_focus(ui.ctx());
+            // a click or drag elsewhere drops the keyframe selection (a diamond selects again below)
+            self.timeline.key = None;
         }
         // ---------- Clicks ----------
         let mods = ui.input(|i| i.modifiers);
@@ -1918,6 +1997,8 @@ impl App {
                     self.playhead = at;
                 } else if p.y < ruler.bottom() && p.x >= x0 {
                     self.set_playhead_ui(Time::from_secs_f64(xt(p.x)), false);
+                } else if let Some((clip, t)) = key_hit(p).filter(|_| !multi) {
+                    self.select_key(clip, t);
                 } else if let Some(b) = hit_block(p) {
                     self.select_only(None);
                     self.selected_transition = Some(b);
@@ -2004,6 +2085,10 @@ impl App {
                     Drag::Scrub
                 } else if self.timeline.tool != Tool::Select {
                     Drag::None
+                } else if let Some((clip, from)) = key_hit(p) {
+                    self.select_key(clip, from);
+                    let start = key_clip.as_ref().map_or(0.0, |(_, c)| c.start.as_secs_f64());
+                    Drag::Key { clip, from, to: from, grab: xt(p.x) - start - from.as_secs_f64() }
                 } else if let Some((clip, handle, value)) = audio_hit(p) {
                     Drag::Audio { clip, handle, value }
                 } else {
@@ -2095,8 +2180,10 @@ impl App {
         let mut snap_line: Option<f64> = None;
         let dragging = resp.dragged() || resp.drag_stopped();
         // Esc cancels moving clips (nothing is changed)
-        if esc && matches!(self.timeline.drag, Drag::Move { .. } | Drag::Trim { .. }) {
+        if esc && matches!(self.timeline.drag, Drag::Move { .. } | Drag::Trim { .. } | Drag::Key { .. }) {
             self.timeline.drag = Drag::None;
+        } else if esc {
+            self.timeline.key = None;
         }
         if let (Some(p), true) = (pointer, dragging) {
             match self.timeline.drag.clone() {
@@ -2335,6 +2422,21 @@ impl App {
                         if resp.drag_stopped() {
                             self.apply_audio_handle(clip, handle, value);
                         }
+                    }
+                }
+                Drag::Key { clip, from, grab, .. } => {
+                    let Some((_, c)) = self.project.find_clip(clip) else {
+                        return;
+                    };
+                    // on the frame grid or snapped (playhead, clip edges), inside the clip
+                    let raw = xt(p.x) - grab;
+                    let snapped = snap_to(raw, &snap_cands(&[]));
+                    snap_line = snapped.or(snap_line);
+                    let at = drop_time(snapped.unwrap_or(raw), snapped.is_some(), fps);
+                    let to = Time(at.0 - c.start.0).clamp(Time::ZERO, c.duration);
+                    self.timeline.drag = Drag::Key { clip, from, to, grab };
+                    if resp.drag_stopped() {
+                        self.move_key(clip, from, to);
                     }
                 }
                 Drag::None => {}
@@ -2826,21 +2928,36 @@ impl App {
                             );
                             p.rect_filled(g, 2.0, theme::ACCENT());
                         }
-                        // keyframes
+                        // keyframes: a dragged one at its new place, the selected one in the accent colour
+                        let near = |a: Time, b: Time| (a.0 - b.0).abs() < 1000;
+                        let moving = match &self.timeline.drag {
+                            Drag::Key { clip, from, to, .. } if *clip == c.id => Some((*from, *to)),
+                            _ => None,
+                        };
+                        let picked = self.timeline.key.filter(|k| k.0 == c.id).map(|k| k.1);
                         for kt in c.keyframes.times() {
-                            let kx = tx(s + kt.as_secs_f64());
+                            let shown = moving.filter(|m| near(m.0, kt)).map_or(kt, |m| m.1);
+                            let kx = tx(s + shown.as_secs_f64());
                             if kx >= cr.left() && kx <= cr.right() {
+                                let sel = picked.is_some_and(|k| near(k, kt));
+                                let hot = sel || key_hover.is_some_and(|k| near(k, kt));
                                 let here = (self.playhead - c.start - kt).0.abs() < 20_000;
                                 theme::diamond(
                                     &p,
-                                    pos2(kx, cr.bottom() - 6.0),
-                                    4.0,
-                                    Some(if here {
+                                    pos2(kx, cr.bottom() - KEY_Y),
+                                    if hot { KEY_R + 1.0 } else { KEY_R },
+                                    Some(if sel || here {
                                         theme::ACCENT()
+                                    } else if hot {
+                                        Color32::WHITE
                                     } else {
                                         Color32::from_white_alpha(170)
                                     }),
-                                    Stroke::new(1.0_f32, Color32::from_black_alpha(160)),
+                                    if sel {
+                                        Stroke::new(1.5_f32, Color32::WHITE)
+                                    } else {
+                                        Stroke::new(1.0_f32, Color32::from_black_alpha(160))
+                                    },
                                 );
                             }
                         }
@@ -3264,6 +3381,50 @@ impl App {
     }
 
     /// Set the playhead (click); `clamp` limits it to the project end.
+    /// Keyframe selected in the timeline, while its clip is the only selection and still has it
+    fn selected_key(&self) -> Option<(ClipId, Time)> {
+        let (clip, t) = self.timeline.key?;
+        let ok = self.selected == Some(clip)
+            && self.sel_extra.is_empty()
+            && self.project.find_clip(clip).is_some_and(|(_, c)| c.keyframes.times().iter().any(|k| (k.0 - t.0).abs() < 1000));
+        ok.then_some((clip, t))
+    }
+    /// Select the keyframe at `t` of `clip`; the playhead goes onto it, so the inspector edits it
+    fn select_key(&mut self, clip: ClipId, t: Time) {
+        self.select_only(Some(clip));
+        self.timeline.key = Some((clip, t));
+        if let Some((_, c)) = self.project.find_clip(clip) {
+            let at = c.start + t;
+            self.stop_playback();
+            self.playhead = at;
+        }
+    }
+    /// Move the keys at `from` to `to` (one undo step); they stay selected
+    fn move_key(&mut self, clip: ClipId, from: Time, to: Time) {
+        let Some((_, c)) = self.project.find_clip(clip) else {
+            return;
+        };
+        let keyframes = move_keys(&c.keyframes, from, to);
+        if keyframes != c.keyframes {
+            self.apply(EditOp::SetKeyframes { clip, keyframes });
+        }
+        self.select_key(clip, to);
+    }
+    /// „Delete“ with a keyframe selected: removes its keys (every property), not the clip.
+    /// `false` = no keyframe selected.
+    pub(crate) fn delete_key(&mut self) -> bool {
+        let Some((clip, t)) = self.selected_key() else {
+            return false;
+        };
+        self.timeline.key = None;
+        let Some((_, c)) = self.project.find_clip(clip) else {
+            return false;
+        };
+        let keyframes = remove_keys_at(&c.keyframes, t);
+        self.live = None;
+        self.apply(EditOp::SetKeyframes { clip, keyframes });
+        true
+    }
     fn set_playhead_ui(&mut self, t: Time, clamp: bool) {
         let fps = self.project.settings.fps;
         if self.playing {
@@ -5742,5 +5903,151 @@ mod tests {
                 assert!(at.iter().all(|x| x.0 == 0) && at[0].2 == at[1].1 && at[1].2 == at[2].1, "touching both: {at:?}");
             }
         }
+    }
+
+    /// Keyframe diamonds: hit area 16 px wide around the centre, the closest one wins; nothing
+    /// outside it (the clip keeps its usual click/drag behaviour there)
+    #[test]
+    fn keyframe_diamond_hit_area() {
+        let keys = [pos2(100.0, 50.0), pos2(112.0, 50.0)];
+        assert_eq!(key_at(&keys, pos2(100.0, 50.0)), Some(0));
+        assert_eq!(key_at(&keys, pos2(92.0, 58.0)), Some(0), "edge of the hit area");
+        assert_eq!(key_at(&keys, pos2(107.0, 50.0)), Some(1), "closer to the second");
+        assert_eq!(key_at(&keys, pos2(91.0, 50.0)), None, "left of it");
+        assert_eq!(key_at(&keys, pos2(100.0, 60.0)), None, "below it");
+        assert_eq!(key_at(&[], pos2(100.0, 50.0)), None);
+    }
+
+    /// Keys of one time across properties: removed together, moved together; dropped onto a key
+    /// of the same property the moved one replaces it; other times and properties stay
+    #[test]
+    fn keyframes_at_one_time_are_removed_and_moved_together() {
+        let s = Time::from_secs_f64;
+        let mut k = Keyframes::default();
+        k.set(Prop::X, s(1.0), 10.0);
+        k.set(Prop::Opacity, s(1.0), 0.5);
+        k.set(Prop::X, s(3.0), 30.0);
+        k.set(Prop::Scale, s(2.0), 2.0);
+
+        let r = remove_keys_at(&k, s(1.0));
+        assert_eq!(r.times(), vec![s(2.0), s(3.0)]);
+        assert!(r.get(Prop::Opacity).is_empty() && !r.0.contains_key(&Prop::Opacity), "empty property gone");
+        assert_eq!(r.get(Prop::X)[0].v, 30.0);
+
+        let m = move_keys(&k, s(1.0), s(1.5));
+        assert_eq!(m.times(), vec![s(1.5), s(2.0), s(3.0)]);
+        assert_eq!((m.get(Prop::X)[0].t, m.get(Prop::X)[0].v), (s(1.5), 10.0));
+        assert_eq!(m.get(Prop::Opacity)[0].t, s(1.5));
+        assert_eq!(move_keys(&k, s(1.0), s(1.0)), k, "same place: unchanged");
+
+        // onto X at 3 s: X there is replaced (one key, the moved value), Opacity just moves
+        let m = move_keys(&k, s(1.0), s(3.0));
+        assert_eq!(m.get(Prop::X).len(), 1);
+        assert_eq!((m.get(Prop::X)[0].t, m.get(Prop::X)[0].v), (s(3.0), 10.0));
+        assert_eq!(m.get(Prop::Opacity)[0].t, s(3.0));
+        assert_eq!(m.get(Prop::Scale)[0].t, s(2.0));
+    }
+
+    /// The timeline with a keyframed clip (2x speed, reversed: key times stay relative to the clip
+    /// start in timeline time): a click on a diamond selects that keyframe and puts the playhead on
+    /// it without moving the clip; „delete“ removes only its keys (one undo step), the clip stays
+    /// selected; dragging a diamond moves its keys on the frame grid, clamped to the clip, one
+    /// undo step per drag
+    #[test]
+    fn keyframe_click_delete_and_drag_in_the_timeline() {
+        use egui::{Event, PointerButton};
+        let s = Time::from_secs_f64;
+        let fps = Rational::new(30, 1);
+        let (mut p, ids) = lanes(fps, false, &[(TrackKind::Video, true, &[(1.0, 4.0)])]);
+        let id = ids[0][0];
+        {
+            let c = &mut p.timeline.tracks[0].clips[0];
+            c.speed = 2.0;
+            c.fx.reverse = true;
+            c.keyframes.set(Prop::X, s(1.0), 10.0);
+            c.keyframes.set(Prop::Opacity, s(1.0), 0.5);
+            c.keyframes.set(Prop::Scale, s(3.0), 2.0);
+        }
+        let ctx = egui::Context::default();
+        let mut app = crate::saving::tests::test_app_with(ctx.clone());
+        app.set_doc(p);
+        app.timeline.pps = 100.0;
+        app.timeline.scroll = 0.0;
+        app.playhead = Time::ZERO;
+        app.select_only(Some(id));
+        let mut t = 0.0;
+        let mut step = |app: &mut App, events: Vec<Event>| {
+            t += 0.5;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, bench::SCREEN)), time: Some(t), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::bottom("tl").exact_height(bench::PANEL_H).show(ctx, |ui| app.timeline_panel(ui));
+            });
+        };
+        let btn = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+        step(&mut app, vec![Event::PointerMoved(pos2(1200.0, 700.0))]);
+        let y = {
+            let m = &app.timeline.motion;
+            let (top, h) = m.rows[&m.order[0]];
+            top + h - KEY_Y
+        };
+        let undos = |app: &App| app.doc.lock().unwrap().undo_entries().len();
+        let clip = |app: &App| app.project.find_clip(id).map(|(_, c)| c.clone());
+        let before = clip(&app).unwrap();
+        // find the diamond of the key at 1 s: click along the bottom of the clip until one is selected
+        let mut x = 200.0;
+        while app.timeline.key.is_none() {
+            app.select_only(Some(id));
+            step(&mut app, vec![Event::PointerMoved(pos2(x, y)), btn(pos2(x, y), true)]);
+            step(&mut app, vec![btn(pos2(x, y), false)]);
+            x += 3.0;
+            assert!(x < 900.0, "no diamond to click");
+        }
+        assert_eq!(app.timeline.key, Some((id, s(1.0))), "first diamond = key at 1 s");
+        assert_eq!(app.selected_key(), Some((id, s(1.0))));
+        assert_eq!(app.playhead, s(2.0), "playhead on the key");
+        assert_eq!(app.selection(), vec![id]);
+        assert_eq!(clip(&app), Some(before.clone()), "nothing moved or trimmed");
+        assert_eq!(undos(&app), 0);
+
+        // delete: only the keys at 1 s, the clip stays selected, no keyframe
+        app.run_action(&ctx, "delete");
+        let c = clip(&app).expect("clip kept");
+        assert_eq!(c.keyframes.times(), vec![s(3.0)]);
+        assert_eq!(undos(&app), 1, "one undo step");
+        assert_eq!((app.selected, app.selected_key()), (Some(id), None));
+        app.undo();
+        app.sync_project();
+        assert_eq!(clip(&app), Some(before.clone()));
+
+        // drag the diamond by 0.5 s (several moves): one undo step, keys at 1.5 s
+        let kx = x - 3.0;
+        step(&mut app, vec![Event::PointerMoved(pos2(kx, y)), btn(pos2(kx, y), true)]);
+        for dx in [10.0, 25.0, 40.0, 50.0] {
+            step(&mut app, vec![Event::PointerMoved(pos2(kx + dx, y))]);
+            assert!(matches!(app.timeline.drag, Drag::Key { .. }), "keyframe drag, not a clip move");
+        }
+        step(&mut app, vec![btn(pos2(kx + 50.0, y), false)]);
+        let c = clip(&app).unwrap();
+        assert_eq!(c.keyframes.times(), vec![s(1.5), s(3.0)]);
+        assert_eq!(c.keyframes.get(Prop::Opacity)[0].t, s(1.5), "all properties of the key moved");
+        assert_eq!((c.start, c.duration), (before.start, before.duration), "clip not moved");
+        assert_eq!(undos(&app), 1, "one undo step per drag");
+        assert_eq!(app.selected_key(), Some((id, s(1.5))), "stays selected at its new place");
+        let t = c.keyframes.times()[0];
+        assert_eq!(c.start + t, (c.start + t).snap_to_frame(fps), "on the frame grid");
+
+        // far past the clip end: clamped to the clip
+        let kx = kx + 50.0;
+        step(&mut app, vec![Event::PointerMoved(pos2(kx, y)), btn(pos2(kx, y), true)]);
+        step(&mut app, vec![Event::PointerMoved(pos2(kx + 300.0, y))]);
+        step(&mut app, vec![Event::PointerMoved(pos2(kx + 900.0, y))]);
+        step(&mut app, vec![btn(pos2(kx + 900.0, y), false)]);
+        assert_eq!(clip(&app).unwrap().keyframes.times(), vec![s(3.0), s(4.0)]);
+        assert_eq!(undos(&app), 2);
+
+        // Esc drops the keyframe selection
+        assert!(app.selected_key().is_some());
+        step(&mut app, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+        assert_eq!(app.timeline.key, None);
     }
 }

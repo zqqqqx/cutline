@@ -47,7 +47,7 @@ id_type!(MediaId);
 
 /// Raise this whenever a field is added whose loss would change the user's edit: older versions
 /// then refuse the file instead of loading it and saving it back without that field.
-pub const PROJECT_SCHEMA_VERSION: u32 = 7;
+pub const PROJECT_SCHEMA_VERSION: u32 = 8;
 
 /// Up to this version bundled content had its old (German) ids and file names: such a project is
 /// converted when it is opened (see [`crate::legacy`]) and saved in the current version from then on.
@@ -805,6 +805,18 @@ pub struct TextStyle {
     /// Karaoke: the word currently spoken in its own color
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub karaoke: Option<Karaoke>,
+    /// Parts of `text` in their own color. They belong to this text: change it on an existing clip
+    /// with [`TextStyle::set_text`], and keep them out of looks carried to another text.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<ColorRange>,
+}
+
+/// Characters `start..end` of `TextStyle::text` (as typed, before uppercase and wrapping) in `color`
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ColorRange {
+    pub start: usize,
+    pub end: usize,
+    pub color: [u8; 4],
 }
 
 /// Text shadow: colour (alpha = opacity), offset and softness in project pixels (y down).
@@ -919,6 +931,76 @@ impl TextStyle {
         let i = karaoke_word(&k.starts(&self.text, dur), t)?;
         Some(if k.fill { 0..i + 1 } else { i..i + 1 })
     }
+
+    /// Own color of each character of `text` (`None` = `color`); ranges outside the text are cut.
+    pub fn char_colors(&self) -> Vec<Option<[u8; 4]>> {
+        let mut v = vec![None; self.text.chars().count()];
+        for r in &self.colors {
+            let end = r.end.min(v.len());
+            v[r.start.min(end)..end].fill(Some(r.color));
+        }
+        v
+    }
+
+    /// Set the own colors, one entry per character of `text`.
+    pub fn set_char_colors(&mut self, v: &[Option<[u8; 4]>]) {
+        let mut start = 0;
+        self.colors.clear();
+        for run in v.chunk_by(|a, b| a == b) {
+            let end = start + run.len();
+            self.colors.extend(run[0].map(|color| ColorRange { start, end, color }));
+            start = end;
+        }
+    }
+
+    /// Color the characters `sel` (`None` takes their own color away).
+    pub fn color_chars(&mut self, sel: std::ops::Range<usize>, color: Option<[u8; 4]>) {
+        let mut v = self.char_colors();
+        let end = sel.end.min(v.len());
+        v[sel.start.min(end)..end].fill(color);
+        self.set_char_colors(&v);
+    }
+
+    /// Replace the text and move the color ranges along: what stays keeps its color, what comes in
+    /// takes over the color it replaces or is typed into (after a colored part: unless it starts with
+    /// a space). `cursor`: cursor position after the edit, it settles where a repeated letter came in.
+    pub fn set_text(&mut self, text: String, cursor: Option<usize>) {
+        if self.colors.is_empty() || text == self.text {
+            self.text = text;
+            return;
+        }
+        let mut colors = self.char_colors();
+        let (old, new): (Vec<char>, Vec<char>) = (self.text.chars().collect(), text.chars().collect());
+        let max = old.len().min(new.len());
+        let same = |(a, b): &(&char, &char)| a == b;
+        let tail = cursor.map_or(max, |c| new.len().saturating_sub(c).min(max));
+        let tail = old.iter().rev().zip(new.iter().rev()).take(tail).take_while(same).count();
+        let head = old.iter().zip(&new).take(max - tail).take_while(same).count();
+        let (gone, added) = (head..old.len() - tail, &new[head..new.len() - tail]);
+        let color = match colors[gone.clone()] {
+            // typed over text of one color; over several colors there is none to take over
+            [first, ref rest @ ..] => first.filter(|_| rest.iter().all(|c| *c == first)),
+            [] => {
+                let before = head.checked_sub(1).and_then(|i| colors[i]);
+                let inside = colors.get(head) == Some(&before);
+                before.filter(|_| inside || added.first().is_some_and(|c| !c.is_whitespace()))
+            }
+        };
+        colors.splice(gone, std::iter::repeat_n(color, added.len()));
+        self.text = text;
+        self.set_char_colors(&colors);
+    }
+
+    /// The text as it is drawn (uppercase applied, not wrapped) with the own color of each character
+    pub fn shown(&self) -> (String, Vec<Option<[u8; 4]>>) {
+        let colors = self.char_colors();
+        if !self.uppercase {
+            return (self.text.clone(), colors);
+        }
+        // uppercase can be longer (ß → SS)
+        let long = self.text.chars().zip(colors).flat_map(|(c, col)| std::iter::repeat_n(col, c.to_uppercase().count())).collect();
+        (self.text.to_uppercase(), long)
+    }
 }
 
 impl Default for TextStyle {
@@ -939,6 +1021,7 @@ impl Default for TextStyle {
             line_spacing: 1.0,
             align: 0,
             karaoke: None,
+            colors: Vec::new(),
         }
     }
 }

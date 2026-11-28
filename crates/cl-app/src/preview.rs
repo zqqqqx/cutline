@@ -1308,7 +1308,8 @@ fn run(job: Job) -> Option<Done> {
             }
             let ok = cl_media::ffmpeg_command()
                 .ok()?
-                .args(["-v", "error", "-nostdin", "-y", "-ss", &format!("{:.3}", at.as_secs_f64())])
+                .args(["-v", "error", "-nostdin", "-y"])
+                .args(cl_media::seek_args(at.as_secs_f64()))
                 .arg("-i")
                 .arg(&path)
                 .args(["-frames:v", "1", "-vf", "scale=384:216:force_original_aspect_ratio=decrease,pad=384:216:(ow-iw)/2:(oh-ih)/2:color=0x1F1F24,format=rgba", "-f", "rawvideo", "-pix_fmt", "rgba"])

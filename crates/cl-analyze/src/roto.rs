@@ -481,7 +481,8 @@ impl Reader {
         let ss = (grid.time(from) - 0.25 / grid.fps).max(0.0);
         let mut child = cl_media::ffmpeg_command()
             .map_err(oe)?
-            .args(["-v", "error", "-nostdin", "-ss", &format!("{ss:.6}")])
+            .args(["-v", "error", "-nostdin"])
+            .args(cl_media::seek_args(ss))
             .arg("-i")
             .arg(src)
             .args(["-an", "-vf", &format!("scale={s}:{s}:flags=bilinear,format=rgb24"), "-f", "rawvideo", "-"])

@@ -21,6 +21,32 @@
 
 **Behoben**
 
+## 0.22.0 – 2026-11-28
+
+### English
+
+**New**
+- **Color single words.** Mark a word or any part of a text in the inspector and pick a color: only the marked part changes, in the player and in the export. An eraser next to the color removes the word colors.
+
+**Improved**
+- **Keyframes in the timeline.** The keyframe diamonds on the selected clip are larger and can be clicked to select a keyframe, removed with Delete or Backspace, and dragged to another time.
+
+**Fixed**
+- **JPEG and TGA images show again.** Such an image stayed black in the player and had no picture on its clip, in the media list and on the project tile; the export was not affected.
+- **Playback deep in a long clip starts at once.** The sound was read from the start of the clip every time: far into a long recording the player loaded for seconds and then played for a moment without sound.
+
+### Deutsch
+
+**Neu**
+- **Einzelne Wörter einfärben.** Im Inspektor ein Wort oder einen beliebigen Teil des Textes markieren und eine Farbe wählen: nur der markierte Teil ändert sich, im Player und im Export. Ein Radierer neben der Farbe entfernt die Wortfarben.
+
+**Verbessert**
+- **Keyframes in der Zeitleiste.** Die Keyframe-Rauten am ausgewählten Clip sind größer, lassen sich anklicken und so auswählen, mit Entf oder Rücktaste löschen und auf eine andere Zeit ziehen.
+
+**Behoben**
+- **JPEG- und TGA-Bilder werden wieder angezeigt.** Ein solches Bild blieb im Player schwarz und hatte kein Bild auf dem Clip, in der Medienliste und auf der Projektkachel; der Export war nicht betroffen.
+- **Wiedergabe tief in einem langen Clip startet sofort.** Der Ton wurde jedes Mal vom Clip-Anfang an gelesen: weit hinten in einer langen Aufnahme lud der Player sekundenlang und spielte dann kurz ohne Ton.
+
 ## 0.21.0 – 2026-11-28
 
 ### English

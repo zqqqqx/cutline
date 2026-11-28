@@ -3091,7 +3091,11 @@ impl App {
                 "split" => self.split_at_playhead(),
                 "undo" => self.undo(),
                 "redo" => self.redo(),
-                "delete" => self.delete_selected(),
+                "delete" => {
+                    if !self.delete_key() {
+                        self.delete_selected();
+                    }
+                }
                 "import" => self.pick_media(),
                 "save" => self.save(false),
                 "save_as" => self.save(true),

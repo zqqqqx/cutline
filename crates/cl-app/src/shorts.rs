@@ -364,7 +364,7 @@ pub fn make_short(p: &Project, a: Time, b: Time, name: &str, captions: Option<(&
     if let Some((ids, pre)) = captions {
         for c in out.timeline.tracks.iter_mut().filter(|t| ids.contains(&t.id)).flat_map(|t| t.clips.iter_mut()) {
             if let ClipContent::Text(s) = &mut c.content {
-                *s = TextStyle { text: std::mem::take(&mut s.text), ..(pre.style)() };
+                *s = TextStyle { text: std::mem::take(&mut s.text), colors: std::mem::take(&mut s.colors), ..(pre.style)() };
                 c.transform.y = 1920.0 * pre.y;
                 c.anim.intro = pre.intro.map(|id| AnimRef {
                     id: id.into(),

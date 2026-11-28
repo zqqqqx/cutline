@@ -2029,6 +2029,184 @@ mod transition_tests {
         assert!(it.iter().max().copied().unwrap_or(0) > ps * 8 / 10, "italic: no soft shadow");
     }
 
+    /// Text with colored parts: preview and export give the same letters the same colors, in one line
+    /// (also inside a word), across a wrapped line and after an uppercase letter that gets longer.
+    /// Counted are the upright strokes of an „H“ (bundled font) per color along each line, because
+    /// the preview sets the text in another font.
+    #[test]
+    fn colored_parts_match_export() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let app = crate::saving::tests::test_app();
+        let dir = tempfile::tempdir().unwrap();
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        // (text, uppercase, size, red, blue, lines)
+        let cases = [
+            ("HHHHHHHH", false, 40.0, 2..4, 5..8, 1),
+            ("HHHH HHHH", false, 40.0, 5..9, 0..1, 1),
+            ("HHHH HHHH\nHHHH HHHH", false, 40.0, 7..12, 15..17, 2),
+            ("ßHHHH", true, 40.0, 1..3, 4..5, 1),
+        ];
+        for (text, uppercase, size, r, b, lines) in cases {
+            for align in [-1, 0, 1] {
+                let mut st = TextStyle { text: text.into(), uppercase, size, align, shadow: false, ..Default::default() };
+                st.color_chars(r.clone(), Some(red));
+                st.color_chars(b.clone(), Some(blue));
+                let ts = preview_shapes(&app, &st).pop().unwrap();
+                // (color, strokes) along each line; other letters than H do not count
+                let mut pv: Vec<Vec<([u8; 4], usize)>> = Vec::new();
+                for row in &ts.galley.rows {
+                    let mut v: Vec<([u8; 4], usize)> = Vec::new();
+                    for g in row.glyphs.iter().filter(|g| g.chr == 'H') {
+                        let c = ts.galley.job.sections[g.section_index as usize].format.color.to_srgba_unmultiplied();
+                        match v.last_mut().filter(|e| e.0 == c) {
+                            Some(e) => e.1 += 2,
+                            None => v.push((c, 2)),
+                        }
+                    }
+                    pv.push(v);
+                }
+                let img = anton_frame(&text_project(&st), dir.path());
+                let ex = export_strokes(&img, text.starts_with('ß'));
+                eprintln!("{text:?} {align}: preview {pv:?}, export {ex:?}");
+                assert_eq!(pv.len(), lines, "{text:?}");
+                assert_eq!(ex, pv, "{text:?} {align}");
+            }
+        }
+    }
+
+    /// Strokes of the letters per color along each line of the export frame, a quarter of the line's
+    /// height above its lower edge (below the bar of the H); `skip`: without the two S of an „ß“.
+    fn export_strokes(img: &[u8], skip: bool) -> Vec<Vec<([u8; 4], usize)>> {
+        let color = |x: usize, y: usize| {
+            let p = &img[(y * 320 + x) * 4..][..3];
+            let on = [p[0] > 128, p[1] > 128, p[2] > 128].map(|v| if v { 255 } else { 0 });
+            (on != [0; 3]).then_some([on[0], on[1], on[2], 255])
+        };
+        let mut bands: Vec<std::ops::Range<usize>> = Vec::new();
+        for y in (0..180).filter(|y| (0..320).any(|x| color(x, *y).is_some())) {
+            match bands.last_mut() {
+                Some(l) if l.end == y => l.end = y + 1,
+                _ => bands.push(y..y + 1),
+            }
+        }
+        let mut out = Vec::new();
+        for band in bands {
+            let y = band.end - band.len() / 4;
+            // the color in the middle of each stroke: its edges mix with the background
+            let mut strokes = Vec::new();
+            let mut start = None;
+            for x in 0..320 {
+                match (color(x, y), start) {
+                    (Some(_), None) => start = Some(x),
+                    (None, Some(s)) => {
+                        strokes.push(color((s + x) / 2, y).unwrap());
+                        start = None;
+                    }
+                    _ => {}
+                }
+            }
+            if skip {
+                // the H follow at the end: two strokes each
+                strokes.drain(..strokes.len() - 8);
+            }
+            out.push(strokes.chunk_by(|a, b| a == b).map(|c| (c[0], c.len())).collect());
+        }
+        out
+    }
+
+    /// Colored part across an automatic line break: the export wraps the text in its own font, the
+    /// colors stay on their letters. Every color has exactly the strokes of its letters.
+    #[test]
+    fn colored_part_spans_a_wrapped_line_in_the_export() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (white, red) = ([255, 255, 255, 255], [255, 0, 0, 255]);
+        // two leading spaces (dropped at the wrap) must not shift the colors
+        let mut st = TextStyle { text: "HHHHHHHH  HHHHHHHH".into(), size: 60.0, shadow: false, ..Default::default() };
+        st.color_chars(6..13, Some(red));
+        let ex = export_strokes(&anton_frame(&text_project(&st), dir.path()), false);
+        assert_eq!(ex, [vec![(white, 12), (red, 4)], vec![(red, 6), (white, 10)]]);
+    }
+
+    /// Karaoke with colored parts: the spoken word has the highlight, the others their own color.
+    #[test]
+    fn karaoke_highlight_lies_over_colored_parts() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let app = crate::saving::tests::test_app();
+        let (white, red, blue) = ([255, 255, 255, 255], [255, 0, 0, 255], [0, 0, 255, 255]);
+        let mut st = TextStyle { text: "HHHH HHHH HHHH".into(), size: 40.0, shadow: false, ..Default::default() };
+        st.color_chars(0..9, Some(red));
+        st.karaoke = Some(Karaoke { color: blue, fill: false, words: Vec::new() });
+        let ex = export_strokes(&anton_frame(&text_project(&st), dir.path()), false);
+        assert_eq!(ex, [vec![(blue, 8), (red, 8), (white, 8)]]);
+        // the preview lights the word the same way
+        let ctx = egui::Context::default();
+        ctx.begin_pass(egui::RawInput::default());
+        let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 180.0)));
+        app.draw_text(&painter, &st, pos2(160.0, 90.0), 1.0, 0.0, 1.0, 320.0, Some(0..1));
+        let out = ctx.end_pass();
+        let egui::Shape::Text(ts) = &out.shapes.last().unwrap().shape else { panic!() };
+        let parts: Vec<_> = ts.galley.job.sections.iter().map(|s| (s.byte_range.clone(), s.format.color)).collect();
+        assert_eq!(parts, [(0..5, Color32::BLUE), (5..10, Color32::RED), (10..14, Color32::WHITE)]);
+    }
+
+    /// Coloring a part must not move anything: parts in the text's own color look like the plain
+    /// text, with kerned pairs, in every alignment, with outline, shadow, box, bold and italic.
+    #[test]
+    fn colored_parts_do_not_move_the_text_in_the_export() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let red = Shadow { color: [255, 0, 0, 153], dx: 5.0, dy: 5.0, blur: 0.0 };
+        let base = TextStyle { text: "AVATAR To We\nLTAV 11".into(), size: 48.0, shadow: false, ..Default::default() };
+        let styles = [
+            ("left", TextStyle { align: -1, ..base.clone() }),
+            ("center", base.clone()),
+            ("right, odd size", TextStyle { align: 1, size: 47.6, ..base.clone() }),
+            ("outline", TextStyle { outline: Some((4.0, [0, 90, 200, 255])), ..base.clone() }),
+            ("hard shadow", TextStyle { shadow: true, shadow_style: Some(red), ..base.clone() }),
+            ("soft shadow", TextStyle { shadow: true, shadow_style: Some(Shadow { blur: 8.0, ..red }), ..base.clone() }),
+            ("box, spacing", TextStyle { background: Some([0, 120, 0, 255]), line_spacing: 1.4, ..base.clone() }),
+            ("all", TextStyle { shadow: true, shadow_style: Some(red), outline: Some((3.0, [0, 90, 200, 255])), bold: true, italic: true, ..base.clone() }),
+        ];
+        for (name, plain) in styles {
+            let mut st = plain.clone();
+            for i in (0..st.text.chars().count()).step_by(2) {
+                st.color_chars(i..i + 1, Some(st.color));
+            }
+            let (a, b) = (anton_frame(&text_project(&plain), dir.path()), anton_frame(&text_project(&st), dir.path()));
+            let diff = || a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b));
+            let off = diff().filter(|d| *d > 100).count();
+            let ink = a.chunks_exact(4).filter(|p| p[..3].iter().any(|v| *v > 60)).count();
+            let mean = diff().map(|d| d as f32).sum::<f32>() / (ink * 3) as f32;
+            eprintln!("{name}: {off} values more than 100 off, mean difference {mean:.2}");
+            assert!(ink > 1000 && off < 30 && mean < 4.0, "{name}: {off} values far off, mean {mean:.2}");
+        }
+    }
+
+    /// Outline, shadow and bold print are set in the same pieces as the letters: every letter has
+    /// its layers exactly below it, and only the letters are colored.
+    #[test]
+    fn colored_parts_keep_their_layers_in_the_preview() {
+        let app = crate::saving::tests::test_app();
+        let mut st = TextStyle { text: "AVAVAV".into(), size: 60.0, bold: true, outline: Some((4.0, [0, 0, 0, 255])), ..Default::default() };
+        st.color_chars(1..4, Some([255, 0, 0, 255]));
+        let shapes = preview_shapes(&app, &st);
+        assert_eq!(shapes.len(), 15, "shadow, 12 x outline, text, bold print");
+        let xs = |s: &egui::epaint::TextShape| s.galley.rows[0].glyphs.iter().map(|g| g.pos.x).collect::<Vec<_>>();
+        assert!(shapes.iter().all(|s| xs(s) == xs(&shapes[13])));
+        let red = |s: &egui::epaint::TextShape| s.galley.job.sections.iter().any(|x| x.format.color == Color32::RED);
+        assert_eq!(shapes.iter().map(red).collect::<Vec<_>>(), [vec![false; 13], vec![true; 2]].concat());
+    }
+
     /// Shadow: default look (black 60 % on a white box), red 12/−8 and red 40/40: the preview draws
     /// it at the export's offset in the export's colour, and the export does not cut it off at the
     /// edge of the text sprite. Measured on the edge of the shadow that sticks out past the text:
@@ -3159,11 +3337,7 @@ impl App {
         canvas_w: f32,
         lit: Option<std::ops::Range<usize>>,
     ) -> egui::Vec2 {
-        let txt = if st.uppercase {
-            st.text.to_uppercase()
-        } else {
-            st.text.clone()
-        };
+        let (txt, own) = st.shown();
         let px = (st.size * k).max(2.0);
         let font = egui::FontId::new(px, self.font_family(st.font_family.as_deref()));
         let wrap = if st.auto_wrap {
@@ -3179,7 +3353,22 @@ impl App {
             let w = cl_core::word_ranges(&txt);
             Some((w.get(lit.start)?.start..w.get(lit.end - 1)?.end, a(kar.color)))
         });
-        let job = |col: Color32, hi: Option<(std::ops::Range<usize>, Color32)>| {
+        // pieces of one color (whitespace shows none). All layers are laid out in the same pieces: there
+        // is no kerning between them, so outline and shadow would not lie under their letters
+        let mut runs: Vec<(std::ops::Range<usize>, Color32)> = Vec::new();
+        for ((at, ch), own) in txt.char_indices().zip(own) {
+            let col = match &hi {
+                Some((r, hc)) if r.contains(&at) => *hc,
+                _ => a(own.unwrap_or(st.color)),
+            };
+            let end = at + ch.len_utf8();
+            match runs.last_mut() {
+                Some((r, c)) if *c == col || ch.is_whitespace() => r.end = end,
+                _ => runs.push((at..end, col)),
+            }
+        }
+        // `all`: everything in one color (outline, shadow)
+        let job = |all: Option<Color32>| {
             let mut j = egui::text::LayoutJob::default();
             let fmt = |color| egui::TextFormat {
                 font_id: font.clone(),
@@ -3188,13 +3377,11 @@ impl App {
                 italics: st.italic,
                 ..Default::default()
             };
-            match hi {
-                Some((r, hc)) => {
-                    j.append(&txt[..r.start], 0.0, fmt(col));
-                    j.append(&txt[r.clone()], 0.0, fmt(hc));
-                    j.append(&txt[r.end..], 0.0, fmt(col));
-                }
-                None => j.append(&txt, 0.0, fmt(col)),
+            if runs.is_empty() {
+                j.append("", 0.0, fmt(a(st.color)));
+            }
+            for (r, col) in &runs {
+                j.append(&txt[r.clone()], 0.0, fmt(all.unwrap_or(*col)));
             }
             j.wrap.max_width = wrap;
             j.halign = match st.align {
@@ -3204,7 +3391,7 @@ impl App {
             };
             j
         };
-        let galley = p.layout_job(job(a(st.color), hi.clone()));
+        let galley = p.layout_job(job(None));
         let size = galley.size();
         let rot = |v: egui::Vec2| {
             let (s, c) = angle.sin_cos();
@@ -3245,7 +3432,7 @@ impl App {
             let total = sh.color[3] as f32 / 255.0 * alpha;
             let each = ((1.0 - (1.0 - total).powf(1.0 / n)) * 255.0).round() as u8;
             let [r, g, b, _] = sh.color;
-            let sg = p.layout_job(job(Color32::from_rgba_unmultiplied(r, g, b, each), None));
+            let sg = p.layout_job(job(Some(Color32::from_rgba_unmultiplied(r, g, b, each))));
             for (ri, (radius, count)) in rings.into_iter().enumerate() {
                 for i in 0..count {
                     // the outer ring between the inner one's copies
@@ -3255,12 +3442,12 @@ impl App {
                 }
             }
         } else if st.shadow && (dx, dy) != (0, 0) {
-            let sg = p.layout_job(job(a(sh.color), None));
+            let sg = p.layout_job(job(Some(a(sh.color))));
             let off = rot(vec2(dx as f32, dy as f32) * k);
             p.add(egui::epaint::TextShape::new(anchor + off, sg, Color32::BLACK).with_angle(angle));
         }
         if let Some((w, col)) = st.outline {
-            let og = p.layout_job(job(a(col), None));
+            let og = p.layout_job(job(Some(a(col))));
             let r = (w * k).clamp(0.6, 12.0);
             for i in 0..12 {
                 let ang = i as f32 / 12.0 * std::f32::consts::TAU;
@@ -3277,7 +3464,7 @@ impl App {
         p.add(egui::epaint::TextShape::new(anchor, galley, a(st.color)).with_angle(angle));
         if st.bold {
             // imitate bold when the font has no bold face of its own
-            let g2 = p.layout_job(job(a(st.color), hi));
+            let g2 = p.layout_job(job(None));
             p.add(
                 egui::epaint::TextShape::new(anchor + rot(vec2(px * 0.03, 0.0)), g2, a(st.color))
                     .with_angle(angle),

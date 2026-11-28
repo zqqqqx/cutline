@@ -886,13 +886,29 @@ impl App {
         let ClipContent::Text(st) = &mut c.content else {
             return;
         };
-        let r = ui.add(
-            egui::TextEdit::multiline(&mut st.text)
-                .id_salt(("clip-text", c.id))
-                .desired_rows(3)
-                .desired_width(f32::INFINITY)
-                .hint_text(crate::tr("Enter text")),
-        );
+        let mut text = st.text.clone();
+        let out = egui::TextEdit::multiline(&mut text)
+            .id_salt(("clip-text", c.id))
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .hint_text(crate::tr("Enter text"))
+            .show(ui);
+        let chars = text.chars().count();
+        let cursor = out.state.cursor.char_range();
+        st.set_text(text, cursor.map(|c| c.primary.index));
+        // marked characters; they stay marked, and visibly so, while the color is picked
+        let sel = cursor.map_or(0..0, |c| {
+            let [a, b] = c.sorted();
+            a.index.min(chars)..b.index.min(chars)
+        });
+        let r = out.response;
+        if !sel.is_empty() && !r.has_focus() {
+            let at = |i| out.galley.from_ccursor(egui::text::CCursor::new(i));
+            let mut marked = out.galley.clone();
+            let range = egui::text::CursorRange { primary: at(sel.end), secondary: at(sel.start) };
+            egui::text_selection::visuals::paint_text_selection(&mut marked, ui.visuals(), &range, None);
+            ui.painter().with_clip_rect(out.text_clip_rect).galley(out.galley_pos, marked, ui.visuals().text_color());
+        }
         if self.focus_text {
             r.request_focus();
             self.focus_text = false;
@@ -953,7 +969,30 @@ impl App {
                 .show(ui)
         });
         theme::row(ui, "Color", |ui| {
-            if widgets::color_button(ui, &mut st.color) {
+            // everything marked counts as the whole text
+            let part = !sel.is_empty() && sel.len() < chars;
+            let own = st.char_colors();
+            let mut col = own.get(sel.start).copied().flatten().filter(|_| part).unwrap_or(st.color);
+            let changed = widgets::color_button(ui, &mut col);
+            if changed {
+                if part {
+                    st.color_chars(sel.clone(), Some(col));
+                } else {
+                    st.color = col;
+                    if !sel.is_empty() {
+                        st.colors.clear();
+                    }
+                }
+                e.changed = true;
+            }
+            // dragging in the picker is one step, taken over on release
+            let (down, released) = ui.input(|i| (i.pointer.any_down(), i.pointer.any_released()));
+            if (changed && !down) || (released && self.live.is_some() && !r.has_focus()) {
+                e.commit = true;
+            }
+            let shown = if sel.is_empty() { 0..chars } else { sel };
+            if own[shown.clone()].iter().any(Option::is_some) && theme::icon_button(ui, icon::ERASER, "Remove word colors", true, false).clicked() {
+                st.color_chars(shown, None);
                 e.commit = true;
             }
         });

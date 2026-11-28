@@ -344,11 +344,9 @@ pub fn gray_frames(
             "-v",
             "error",
             "-nostdin",
-            "-ss",
-            &format!("{start:.3}"),
-            "-t",
-            &format!("{dur:.3}"),
         ])
+        .args(cl_media::seek_args(start))
+        .args(["-t", &format!("{dur:.3}")])
         .arg("-i")
         .arg(path)
         .args([

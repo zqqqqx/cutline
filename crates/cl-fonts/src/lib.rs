@@ -527,6 +527,26 @@ pub fn text_width(data: &[u8], index: u32, size: f32, text: &str) -> Option<f32>
     )
 }
 
+/// Where each character of a line starts when the line is shaped as a whole (with kerning, like
+/// FFmpeg's `drawtext`), as `(byte offset, x)`, at the end `(line.len(), width)`.
+/// shortcut: left to right only; right-to-left text needs its glyph order when it is colored in parts.
+pub fn char_starts(data: &[u8], index: u32, size: f32, line: &str) -> Option<Vec<(usize, f32)>> {
+    let face = rustybuzz::Face::from_slice(data, index)?;
+    let scale = size / face.units_per_em() as f32;
+    let mut buf = rustybuzz::UnicodeBuffer::new();
+    buf.push_str(line);
+    let glyphs = rustybuzz::shape(&face, &[], buf);
+    let mut x = 0.0;
+    let mut v = Vec::new();
+    for (info, pos) in glyphs.glyph_infos().iter().zip(glyphs.glyph_positions()) {
+        v.push((info.cluster as usize, x));
+        // FreeType's grid of 1/64 px, as in `drawtext`
+        x += (pos.x_advance as f32 * scale * 64.0).round() / 64.0;
+    }
+    v.push((line.len(), x));
+    Some(v)
+}
+
 /// Wraps text word by word at `max_width` (existing line breaks are kept).
 pub fn wrap_text(data: &[u8], index: u32, size: f32, text: &str, max_width: f32) -> String {
     let mut lines = Vec::new();

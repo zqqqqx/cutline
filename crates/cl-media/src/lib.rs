@@ -550,6 +550,15 @@ fn not_url(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `-ss` before an input: nothing at the start. FFmpeg reads a JPEG or TGA as a one-picture
+/// sequence, and any seek in it, even to 0, ends the input without a frame.
+pub fn seek_args(secs: f64) -> Vec<String> {
+    if secs <= 0.0 {
+        return Vec::new();
+    }
+    vec!["-ss".into(), format!("{secs:.6}")]
+}
+
 #[cfg(test)]
 thread_local! {
     /// FFmpeg processes started by `decode_raw` in this thread (tests)
@@ -586,9 +595,7 @@ fn decode_raw(
         cmd.args(["-hwaccel", a]);
     }
     cmd.args(decoder_args(path));
-    cmd.args(["-ss", &format!("{:.6}", at.as_secs_f64().max(0.0))])
-        .arg("-i")
-        .arg(path);
+    cmd.args(seek_args(at.as_secs_f64())).arg("-i").arg(path);
     match graph {
         Some(g) => graph_arg(&mut cmd, g)?.args(["-map", "[out]"]),
         None => cmd.args(["-vf", &format!("scale={w}:{h}:flags=bilinear,format=rgba")]),
@@ -1519,6 +1526,30 @@ mod tests {
             assert_eq!((m.width, m.height), (180, 320), "{deg}°");
         }
         assert_eq!((probe(&src).unwrap().width, probe(&src).unwrap().height), (320, 180));
+    }
+
+    /// A JPEG or TGA still on the timeline stayed black, without tile and thumbnail: FFmpeg reads
+    /// such a file as a one-picture sequence, and a seek before the input (even to 0) ends it.
+    #[test]
+    fn stills_read_as_a_sequence_decode_at_zero() {
+        if !test_tools() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // 736 px: a JPEG under 2 kB is recognised by its content and was never affected
+        for name in ["s.jpg", "s.tga", "s.png"] {
+            let img = dir.path().join(name);
+            let st = command("ffmpeg").unwrap().args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x1A2360:size=736x736", "-frames:v", "1"]).arg(&img).status().unwrap();
+            assert!(st.success());
+            let f = decode_frame(&img, Time::ZERO, 32, 32).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let px = &f.data[..3];
+            assert!(px[2] > px[0] + 40 && px[2] > px[1] + 40, "{name}: blue expected, got {px:?}");
+            let mut n = 0;
+            decode_frames_each(&img, Time::ZERO, 4, 32, 32, None, None, &mut |_, _| n += 1).unwrap_or_else(|e| panic!("{name} window: {e}"));
+            assert_eq!(n, 1, "{name}: one picture");
+        }
+        assert!(seek_args(0.0).is_empty());
+        assert_eq!(seek_args(1.5), ["-ss", "1.500000"]);
     }
 
     #[test]

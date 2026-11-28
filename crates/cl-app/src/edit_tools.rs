@@ -63,8 +63,8 @@ impl PasteAttrs {
         }
         if self.text {
             if let (ClipContent::Text(s), ClipContent::Text(d)) = (&src.content, &mut dst.content) {
-                let text = std::mem::take(&mut d.text);
-                *d = cl_core::TextStyle { text, ..s.clone() };
+                let (text, colors) = (std::mem::take(&mut d.text), std::mem::take(&mut d.colors));
+                *d = cl_core::TextStyle { text, colors, ..s.clone() };
             }
         }
     }
@@ -406,6 +406,29 @@ mod tests {
         assert!(dst.crop.is_none());
         PasteAttrs { transform: true, ..Default::default() }.apply(&src, &mut dst);
         assert_eq!(dst.crop.left, 0.25);
+    }
+
+    /// Pasted attributes and saved looks carry the text's look, never its colored parts; the
+    /// target keeps its own text and parts.
+    #[test]
+    fn looks_leave_colored_parts_with_their_text() {
+        let mk = |text: &str, part: std::ops::Range<usize>, color: [u8; 4]| {
+            let mut s = cl_core::TextStyle { text: text.into(), ..Default::default() };
+            s.color_chars(part, Some(color));
+            s
+        };
+        let mut look = mk("from here", 0..4, [255, 0, 0, 255]);
+        look.size = 99.0;
+        let dst = mk("there", 2..3, [0, 0, 255, 255]);
+        let want = cl_core::TextStyle { size: 99.0, ..dst.clone() };
+        let clip = |s: &cl_core::TextStyle| Clip::new(ClipContent::Text(s.clone()), Time::ZERO, Time::from_secs_f64(1.0));
+        let (src, mut a, mut b) = (clip(&look), clip(&dst), clip(&dst));
+        PasteAttrs { text: true, ..Default::default() }.apply(&src, &mut a);
+        assert_eq!(a.content, ClipContent::Text(want.clone()));
+        let preset = crate::presets::Preset::from_clip("Look", &src);
+        assert!(preset.text.as_ref().unwrap().colors.is_empty());
+        preset.apply(&mut b);
+        assert_eq!(b.content, ClipContent::Text(want));
     }
 
     /// The look carries chroma and filters; mask, person effect and edge stay with the target clip.

@@ -486,11 +486,9 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
     let data = std::fs::read(&font_path).unwrap_or_default();
     // project file/MCP can contain 1e6 (MCP sets at most 600)
     let size = st.size.clamp(1.0, 1000.0);
-    let mut txt = if st.uppercase {
-        st.text.to_uppercase()
-    } else {
-        st.text.clone()
-    };
+    let (mut txt, colors) = st.shown();
+    // wrapping only changes whitespace: the other characters keep their order
+    let mut own = txt.chars().zip(colors).filter(|(ch, _)| !ch.is_whitespace()).map(|(_, col)| col).collect::<Vec<_>>().into_iter();
     if st.auto_wrap {
         txt = cl_fonts::wrap_text(
             &data,
@@ -541,13 +539,45 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
     for (i, line) in lines.iter().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
         let file = format!("text_{n}_{i}.txt");
         std::fs::write(ctx.workdir.join(&file), line.as_bytes())?;
-        let x = match st.align {
+        let mut x = match st.align {
             a if a < 0 => format!("{:.1}", (lwf - tw) / 2.0),
             a if a > 0 => format!("{:.1}-text_w", (lwf + tw) / 2.0),
             _ => "(w-text_w)/2".to_string(),
         };
+        // a line with colored parts is drawn in pieces of one color: (start, color)
+        let mut runs: Vec<(usize, Option<[u8; 4]>)> = Vec::new();
+        for (at, _) in line.char_indices().filter(|(_, ch)| !ch.is_whitespace()) {
+            let col = own.next().flatten();
+            if runs.last().is_none_or(|r| r.1 != col) {
+                runs.push((at, col));
+            }
+        }
+        let mut pieces: Vec<Piece> = Vec::new();
+        if runs.iter().any(|r| r.1.is_some()) {
+            // `drawtext` rounds the size, and its `text_w` is this width rounded up
+            if let Some(starts) = cl_fonts::char_starts(&data, idx, size.round(), line) {
+                let line_w = starts.last().map_or(0.0, |s| s.1).ceil();
+                // the same place as `x` above (one decimal), on `drawtext`'s grid of 1/64 px: it draws in
+                // quarter pixels, so a letter just below one would jump
+                let tenth = |v: f32| (v * 10.0).round() / 10.0;
+                let left = match st.align {
+                    a if a < 0 => tenth((lwf - tw) / 2.0),
+                    a if a > 0 => tenth((lwf + tw) / 2.0) - line_w,
+                    _ => (lwf - line_w) / 2.0,
+                };
+                let left = (left * 64.0).trunc() / 64.0;
+                x = format!("{left:.6}");
+                for (k, &(at, color)) in runs.iter().enumerate() {
+                    let end = runs.get(k + 1).map_or(line.len(), |r| r.0);
+                    let file = format!("text_{n}_{i}_{k}.txt");
+                    std::fs::write(ctx.workdir.join(&file), line[at..end].trim_end().as_bytes())?;
+                    let dx = starts.iter().rev().find(|s| s.0 <= at).map_or(0.0, |s| s.1);
+                    pieces.push(Piece { file, x: format!("{:.6}", left + dx), color });
+                }
+            }
+        }
         let baseline = top + i as f32 * pitch + (pitch - asc - desc) / 2.0 + asc;
-        files.push((file, x, format!("{baseline:.1}")));
+        files.push((file, x, format!("{baseline:.1}"), pieces));
     }
     let core = |dx: f32, col: [u8; 4], file: &str, x: &str, y: &str| {
         format!(
@@ -565,8 +595,10 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
         dx.abs().max(dy.abs()) as f32 <= (size * 0.25).max(4.0)
     };
     let shadow_alpha = |a: f32| if on_box { a } else { a.sqrt() };
-    let draw_one = |col: [u8; 4], file: &str, x: &str, y: &str| {
-        let mut dt = core(0.0, col, file, x, y);
+    let draw_one = |col: [u8; 4], own: bool, (file, x, y, pieces): &(String, String, String, Vec<Piece>)| {
+        let split = own && !pieces.is_empty();
+        // in pieces: first only outline and shadow of the whole line, so none lies over a neighbour
+        let mut dt = core(0.0, if split { [col[0], col[1], col[2], 0] } else { col }, file, x, y);
         if let Some((bw, col)) = st.outline {
             dt.push_str(&format!(":borderw={bw:.1}:bordercolor={}", rgba(col)));
         }
@@ -586,9 +618,17 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
         }
         // bold and italic like the preview (`draw_text` in the player) from the style's switches, not
         // from the font file's weight: a second imprint offset by 3 % of the size, shear
-        if st.bold {
+        let bold = st.bold.then_some(size * 0.03);
+        if split {
+            for dx in std::iter::once(0.0).chain(bold) {
+                for p in pieces {
+                    dt.push(',');
+                    dt.push_str(&core(dx, p.color.unwrap_or(col), &p.file, &p.x, y));
+                }
+            }
+        } else if let Some(dx) = bold {
             dt.push(',');
-            dt.push_str(&core(size * 0.03, col, file, x, y));
+            dt.push_str(&core(dx, col, file, x, y));
         }
         dt
     };
@@ -606,10 +646,11 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
         let bh = r(block - (pitch - asc - desc) + 2.0 * b).min(lh as i64 - by);
         format!("drawbox=x={bx}:y={by}:w={bw}:h={bh}:color={}:t=fill:replace=1", rgba(bg))
     });
-    let draw = |col: [u8; 4]| {
+    // `own`: with the colored parts (the karaoke highlight has only its color)
+    let draw = |col: [u8; 4], own: bool| {
         // soft shadow: the box lies under the shadow layer
         let mut v: Vec<String> = backdrop.clone().filter(|_| soft.is_none()).into_iter().collect();
-        v.extend(files.iter().map(|(file, x, y)| draw_one(col, file, x, y)));
+        v.extend(files.iter().map(|line| draw_one(col, own, line)));
         if v.is_empty() {
             "null".to_string()
         } else {
@@ -643,11 +684,11 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
         Some(k) if !boxes.is_empty() => {
             // karaoke: cut out the highlighted version per word and overlay it for its time
             let base = ctx.label("kb");
-            ctx.graph.push(format!("{layer},{}[{base}]", draw(st.color)));
+            ctx.graph.push(format!("{layer},{}[{base}]", draw(st.color, true)));
             let parts: Vec<String> = boxes.iter().map(|_| ctx.label("kp")).collect();
             ctx.graph.push(format!(
                 "{layer},{},split={}{}",
-                draw(k.color),
+                draw(k.color, false),
                 parts.len(),
                 parts.iter().map(|p| format!("[{p}]")).collect::<String>()
             ));
@@ -663,7 +704,7 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
             }
             ctx.graph.push(format!("[{cur}]null{shear_text}[{out}]"));
         }
-        _ => ctx.graph.push(format!("{layer},{}{shear_text}[{out}]", draw(st.color))),
+        _ => ctx.graph.push(format!("{layer},{}{shear_text}[{out}]", draw(st.color, true))),
     }
     if let Some(sh) = soft {
         // the text in the shadow colour, opaque (outline as border, bold print included, so overlaps
@@ -673,7 +714,7 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
         let ink = [r, g, b, 255];
         let prints: Vec<String> = files
             .iter()
-            .map(|(file, x, y)| {
+            .map(|(file, x, y, _)| {
                 let y = format!("{y}{dy:+}");
                 let mut dt = core(dx as f32, ink, file, x, &y);
                 if let Some((bw, _)) = st.outline {
@@ -715,6 +756,13 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
         x: value_expr(&s, |e| e.x, "TT"),
         y: value_expr(&s, |e| e.y, "TT"),
     }))
+}
+
+/// Part of a text line in one color (`None` = the text's color): file and left edge for `drawtext`
+struct Piece {
+    file: String,
+    x: String,
+    color: Option<[u8; 4]>,
 }
 
 /// Dimensions of the text area for the karaoke cut-outs (as `drawtext` sets the text)
