@@ -21,6 +21,18 @@
 
 **Behoben**
 
+## 0.23.0 – 2026-11-29
+
+### English
+
+**New**
+- **Replace a clip.** Drop media on a clip while holding Alt, or choose "Replace clip …" in its context menu, to swap its source while position, effects, look, keyframes, fades and transitions stay; a shorter file shortens the clip.
+
+### Deutsch
+
+**Neu**
+- **Clip ersetzen.** Medien mit gedrückter Alt-Taste auf einen Clip ziehen oder im Kontextmenü „Clip ersetzen …“ wählen tauscht seine Quelle aus; Position, Effekte, Aussehen, Keyframes, Blenden und Übergänge bleiben, eine kürzere Datei kürzt den Clip.
+
 ## 0.22.1 – 2026-11-29
 
 ### English

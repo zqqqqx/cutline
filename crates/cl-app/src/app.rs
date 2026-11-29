@@ -1575,6 +1575,74 @@ impl App {
         })
     }
 
+    /// Clip `on` if media of `kind` may replace its source: picture (video, image, GIF) on a picture
+    /// clip, sound on an audio clip, a video with sound on an audio clip (gives its sound). Never on
+    /// text or effect clips, never on a locked track.
+    pub fn replace_target(&self, on: Option<ClipId>, kind: MediaKind, has_audio: bool) -> Option<ClipId> {
+        let (t, c) = self.project.find_clip(on?)?;
+        let fits = match c.content {
+            ClipContent::Media { kind: MediaKind::Audio, .. } => {
+                kind == MediaKind::Audio || (kind == MediaKind::Video && has_audio)
+            }
+            ClipContent::Media { .. } => kind != MediaKind::Audio,
+            _ => false,
+        };
+        (fits && !t.locked).then_some(c.id)
+    }
+
+    /// Replace the source of `clip` with `media` (one undo step). Place, look, effects, keyframes,
+    /// fades, transition and speed stay; the new source plays from its start. A shorter source
+    /// shortens the clip, a longer one keeps its length. What belongs to the old source's picture
+    /// or sound goes: cut-out mask and marks, censor paths, beats, chosen and extracted streams.
+    pub fn replace_clip_media(&mut self, clip: ClipId, media: MediaId) -> bool {
+        let Some(m) = self.project.media(media).cloned() else { return false };
+        let Some(mut c) = self.replace_target(Some(clip), m.kind, m.has_audio).and_then(|id| self.clip_view(id)) else {
+            return false;
+        };
+        let ClipContent::Media { kind, .. } = c.content else { return false };
+        let kind = if kind == MediaKind::Audio { kind } else { m.kind };
+        c.content = ClipContent::Media { media, kind };
+        c.fx.cutout = None;
+        c.fx.cutout_span = None;
+        c.fx.person = None;
+        c.fx.censor.clear();
+        c.roto = None;
+        c.beats.clear();
+        c.audio_stream = None;
+        c.extracted_streams.clear();
+        let (start, duration) = (c.start, c.duration);
+        self.live = None;
+        // the timing op cuts the clip to the end of a shorter source
+        self.apply(EditOp::Batch {
+            label: "Replace clip".into(),
+            ops: vec![
+                EditOp::ReplaceClip { clip: c },
+                EditOp::SetClipTiming { clip, start, duration, source_in: Time::ZERO },
+            ],
+        })
+        .is_some()
+    }
+
+    /// Import `path` and replace the source of `clip` with it, one undo step together.
+    pub fn replace_clip_file(&mut self, clip: ClipId, path: PathBuf) -> bool {
+        let done = self.one_step(|s| {
+            let Some(&m) = s.import_media(vec![path]).first() else { return None };
+            Some(s.replace_clip_media(clip, m))
+        });
+        if done == Some(false) {
+            self.toast_err("This file cannot replace the clip");
+        }
+        done == Some(true)
+    }
+
+    /// „Replace clip …“: pick a file and replace the clip's source with it.
+    pub fn pick_replacement(&mut self, clip: ClipId) {
+        let exts = cl_media::all_media_extensions();
+        if let Some(f) = crate::dialog().add_filter(self.t("tab-media"), &exts).pick_file() {
+            self.replace_clip_file(clip, f);
+        }
+    }
+
     /// Insert an effect or filter as its own element (3 s) at `at`; a track created for it
     /// belongs to the same history step.
     pub fn add_fx_clip(
@@ -4636,7 +4704,7 @@ fn key_releases_wait_for_the_shortcuts() {
     let mut app = crate::saving::tests::test_app();
     let ctx = egui::Context::default();
     let up = egui::Event::Key { key: Key::Space, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE };
-    let mut hook = |app: &mut App, events: Vec<egui::Event>| {
+    let hook = |app: &mut App, events: Vec<egui::Event>| {
         let mut raw = egui::RawInput { events, ..Default::default() };
         eframe::App::raw_input_hook(app, &ctx, &mut raw);
         raw

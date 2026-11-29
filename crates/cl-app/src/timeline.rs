@@ -1010,6 +1010,17 @@ fn asset_kind(p: &Project, a: &DragAsset) -> Option<TrackKind> {
     }
 }
 
+/// Clip that `a`, dropped with Alt on clip `on`, replaces (media and files only, see [`App::replace_target`]).
+fn replace_on(app: &App, a: &DragAsset, on: Option<ClipId>) -> Option<ClipId> {
+    let (kind, sound) = match a {
+        DragAsset::Media(m) => app.project.media(*m).map(|m| (m.kind, m.has_audio))?,
+        DragAsset::File(f) if crate::file_drop::is_audio(f) => (MediaKind::Audio, true),
+        DragAsset::File(_) => (MediaKind::Video, true),
+        _ => return None,
+    };
+    app.replace_target(on, kind, sound)
+}
+
 /// Number of toggles in the track head (lock, eye, sound, solo); none when collapsed.
 fn toggle_count(t: &Track, collapsed: bool) -> usize {
     if collapsed {
@@ -2465,7 +2476,13 @@ impl App {
                 _ => crate::file_drop::Lane::Auto,
             }
         };
-        if let (Some(payload), Some(p)) = (&drop_hover, pointer) {
+        // Alt over a fitting clip: the dropped media replaces its source (marked, no insert preview)
+        let alt = ui.input(|i| i.modifiers.alt);
+        let mut replace_clip = match (&drop_hover, pointer) {
+            (Some(payload), Some(p)) if alt => replace_on(self, payload, hit(p).map(|h| h.0)),
+            _ => None,
+        };
+        if let (Some(payload), Some(p), None) = (&drop_hover, pointer, replace_clip) {
             if let crate::file_drop::Lane::New { gap, .. } = asset_lane(payload, asset_kind(&self.project, payload), p) {
                 insert_lines.push(gap_y(gap));
             }
@@ -2525,22 +2542,36 @@ impl App {
         };
         if let (Some(items), Some(p)) = (self.drops.hover.clone(), self.drops.pos.filter(|p| rect.contains(*p))) {
             let at = drop_at(xt(p.x));
+            // the first file decides; its sound is only known after the check
+            let kind = |audio| if audio { MediaKind::Audio } else { MediaKind::Video };
+            let replace = items
+                .first()
+                .filter(|_| self.drops.alt)
+                .and_then(|i| self.replace_target(hit(p).map(|h| h.0), kind(i.audio), true));
             let target = crate::file_drop::Target {
                 at,
                 video: crate::file_drop::lane_at(&tracks, &drows, lanes, p, TrackKind::Video, ROW_GAP),
                 audio: crate::file_drop::lane_at(&tracks, &drows, lanes, p, TrackKind::Audio, ROW_GAP),
+                replace,
             };
-            for (l, audio) in [(target.video, false), (target.audio, true)] {
-                if let (crate::file_drop::Lane::New { gap, .. }, true) = (l, items.iter().any(|i| i.audio == audio)) {
-                    insert_lines.push(gap_y(gap));
+            if replace.is_some() {
+                replace_clip = replace;
+            } else {
+                for (l, audio) in [(target.video, false), (target.audio, true)] {
+                    if let (crate::file_drop::Lane::New { gap, .. }, true) = (l, items.iter().any(|i| i.audio == audio)) {
+                        insert_lines.push(gap_y(gap));
+                    }
                 }
+                place_ghosts(&items, &target, false);
+                painter.line_segment([pos2(tx(at.as_secs_f64()), ruler.bottom()), pos2(tx(at.as_secs_f64()), rect.bottom())], Stroke::new(1.5_f32, theme::ACCENT()));
             }
-            place_ghosts(&items, &target, false);
-            painter.line_segment([pos2(tx(at.as_secs_f64()), ruler.bottom()), pos2(tx(at.as_secs_f64()), rect.bottom())], Stroke::new(1.5_f32, theme::ACCENT()));
             self.drops.target = Some(target);
         }
+        if replace_clip.is_some() {
+            drop_clip = replace_clip;
+        }
         for d in &self.drops.list {
-            if let Some(t) = &d.target {
+            if let Some(t) = d.target.as_ref().filter(|t| t.replace.is_none()) {
                 place_ghosts(&d.items(image_len), t, true);
             }
         }
@@ -2898,6 +2929,9 @@ impl App {
                         Stroke::new(1.0_f32, Color32::from_white_alpha(90)),
                         egui::StrokeKind::Inside,
                     );
+                }
+                if replace_clip == Some(c.id) {
+                    p.rect_filled(cr, theme::R_CTRL, theme::ACCENT().gamma_multiply(0.3));
                 }
                 if drop_clip == Some(c.id) {
                     p.rect_stroke(
@@ -3304,7 +3338,22 @@ impl App {
         }
 
         // ---------- Drop ----------
-        if let Some(payload) = resp.dnd_release_payload::<DragAsset>() {
+        let release = resp.dnd_release_payload::<DragAsset>();
+        let replace = match (&release, pointer) {
+            (Some(payload), Some(p)) if alt => replace_on(self, payload, hit(p).map(|h| h.0)),
+            _ => None,
+        };
+        if let (Some(clip), Some(payload)) = (replace, &release) {
+            match &**payload {
+                DragAsset::Media(m) => {
+                    self.replace_clip_media(clip, *m);
+                }
+                DragAsset::File(f) => {
+                    self.replace_clip_file(clip, f.clone());
+                }
+                _ => {}
+            }
+        } else if let Some(payload) = release {
             let at = pointer.map(|p| drop_at(xt(p.x)));
             let at = at.unwrap_or(self.playhead);
             let kind = asset_kind(&self.project, &payload);
@@ -3331,7 +3380,7 @@ impl App {
                 self.drop_asset(&payload, at, track, on);
             }
             self.doc.lock().unwrap_or_else(|e| e.into_inner()).squash_since(rev);
-        } else if let (Some(payload), Some(p)) = (&drop_hover, pointer) {
+        } else if let (Some(payload), Some(p), None) = (&drop_hover, pointer, replace_clip) {
             if !matches!(
                 &**payload,
                 DragAsset::Effect(_) | DragAsset::Filter(_) | DragAsset::Transition(_)
@@ -3839,6 +3888,12 @@ impl App {
                 }
                 if video && menu_item(ui, icon::WAVEFORM, "Extract audio", "") {
                     self.extract_audio(id);
+                }
+                if matches!(c.content, ClipContent::Media { .. })
+                    && ui.add_enabled_ui(!tr.locked, |ui| menu_item(ui, icon::SWAP, "Replace clip …", "")).inner
+                {
+                    ui.close_menu();
+                    self.pick_replacement(id);
                 }
                 if matches!(
                     c.content,
@@ -6093,5 +6148,162 @@ mod tests {
         assert_eq!(app.selected_key(), None, "the picked key is not at 1 s any more");
         app.run_action(&ctx, "delete");
         assert!(app.project.find_clip(id).is_none(), "delete acts on the clip as without a key");
+    }
+
+    fn replace_media(kind: MediaKind, secs: f64, sound: bool) -> MediaRef {
+        MediaRef { id: MediaId::new(), path: format!("r{secs}.x").into(), kind, duration: Time::from_secs_f64(secs), width: 64, height: 36, fps: None, has_audio: sound, audio_streams: u32::from(sound), video_codec: None, audio_codec: None, has_alpha: false }
+    }
+
+    /// Replacing a clip's source keeps place, look, effects, keyframes, fades and transition, starts
+    /// the new source at its beginning, shortens the clip to a shorter source (a gap stays) and keeps
+    /// its length with a longer one; masks, censor paths, beats and streams of the old source go.
+    /// One undo step restores everything.
+    #[test]
+    fn replace_clip_keeps_the_clip_and_takes_the_new_media() {
+        let s = Time::from_secs_f64;
+        let (mut p, ids) = lanes(Rational::new(30, 1), false, &[(TrackKind::Video, false, &[(2.0, 6.0), (8.0, 3.0)]), (TrackKind::Audio, false, &[(0.0, 5.0)]), (TrackKind::Text, false, &[])]);
+        let (id, next, tone) = (ids[0][0], ids[0][1], ids[1][0]);
+        {
+            let c = &mut p.timeline.tracks[0].clips[0];
+            c.source_in = s(1.0);
+            c.transform.scale = 0.5;
+            c.volume_db = -3.0;
+            c.fade_in = s(0.5);
+            c.fx.effects.push(FxRef::new("blur"));
+            c.fx.reverse = true;
+            c.keyframes.set(Prop::X, s(1.0), 10.0);
+            c.transition_out = Some(TransitionRef { id: "fade".into(), duration: s(0.5) });
+            c.fx.cutout = Some("mask.mp4".into());
+            c.fx.cutout_span = Some(MatteSpan { start: Time::ZERO, end: s(6.0) });
+            c.fx.censor.push(Censor::default());
+            c.roto = Some(Roto::default());
+            c.beats = vec![s(1.5)];
+            c.audio_stream = Some(1);
+            c.extracted_streams = vec![1];
+        }
+        let text = Clip::new(ClipContent::Text(TextStyle::default()), Time::ZERO, s(2.0));
+        let text_id = text.id;
+        p.timeline.tracks[2].clips.push(text);
+        let short = replace_media(MediaKind::Video, 4.0, false);
+        let long = replace_media(MediaKind::Video, 30.0, false);
+        let image = replace_media(MediaKind::Image, 0.0, false);
+        let song = replace_media(MediaKind::Audio, 2.0, true);
+        let film = replace_media(MediaKind::Video, 3.0, true);
+        p.media.extend([short.clone(), long.clone(), image.clone(), song.clone(), film.clone()]);
+        let mut app = crate::saving::tests::test_app();
+        app.set_doc(p);
+        let before = app.project.clone();
+        let clip = |app: &App, id| app.project.find_clip(id).unwrap().1.clone();
+        let old = clip(&app, id);
+
+        assert!(app.replace_clip_media(id, short.id));
+        assert_eq!(app.doc.lock().unwrap().undo_entries().len(), 1, "one undo step");
+        let c = clip(&app, id);
+        assert_eq!(c.content, ClipContent::Media { media: short.id, kind: MediaKind::Video });
+        assert_eq!((c.start, c.duration, c.source_in, c.speed), (s(2.0), s(4.0), Time::ZERO, 1.0), "ends with the shorter file");
+        assert_eq!(clip(&app, next).start, s(8.0), "nothing ripples, a gap stays");
+        assert_eq!((c.transform, c.volume_db, c.fade_in, &c.fx.effects, c.fx.reverse), (old.transform, old.volume_db, old.fade_in, &old.fx.effects, true));
+        assert_eq!((&c.keyframes, &c.transition_out), (&old.keyframes, &old.transition_out));
+        assert_eq!((&c.fx.cutout, &c.fx.cutout_span, c.fx.censor.len(), &c.roto), (&None, &None, 0, &None), "masks of the old picture go");
+        assert!(c.beats.is_empty() && c.audio_stream.is_none() && c.extracted_streams.is_empty());
+        app.undo();
+        app.sync_project();
+        assert_eq!(app.project, before, "undo restores everything");
+
+        assert!(app.replace_clip_media(id, long.id));
+        assert_eq!((clip(&app, id).duration, clip(&app, id).source_in), (s(6.0), Time::ZERO), "a longer file keeps the length");
+        assert!(app.replace_clip_media(id, image.id));
+        let c = clip(&app, id);
+        assert_eq!((c.content, c.duration), (ClipContent::Media { media: image.id, kind: MediaKind::Image }, s(6.0)));
+
+        // sound on sound; a video gives an audio clip its sound, but not without one
+        assert!(!app.replace_clip_media(id, song.id), "audio never replaces a picture");
+        assert!(!app.replace_clip_media(tone, short.id), "video without sound");
+        assert!(app.replace_clip_media(tone, film.id));
+        let c = clip(&app, tone);
+        assert_eq!((c.content, c.duration), (ClipContent::Media { media: film.id, kind: MediaKind::Audio }, s(3.0)));
+        assert!(app.replace_clip_media(tone, song.id));
+
+        // text clips and locked tracks are never replaced
+        assert!(!app.replace_clip_media(text_id, image.id));
+        app.project.timeline.tracks[0].locked = true;
+        assert!(app.replace_target(Some(id), MediaKind::Video, false).is_none(), "locked track");
+    }
+
+    /// Media dragged from the media list onto a clip with Alt replaces that clip (one undo step);
+    /// without Alt it is inserted as before; with Alt but a kind that does not fit, a text clip or a
+    /// locked track it is inserted as without Alt.
+    #[test]
+    fn alt_drop_on_a_clip_replaces_it() {
+        use egui::{Event, PointerButton};
+        let s = Time::from_secs_f64;
+        // (alt, dropped kind, target track kind, locked, replaced)
+        for (alt, kind, on, locked, replaced) in [
+            (true, MediaKind::Video, TrackKind::Video, false, true),
+            (false, MediaKind::Video, TrackKind::Video, false, false),
+            (true, MediaKind::Image, TrackKind::Video, false, true),
+            (true, MediaKind::Audio, TrackKind::Video, false, false),
+            (true, MediaKind::Audio, TrackKind::Audio, false, true),
+            (true, MediaKind::Video, TrackKind::Video, true, false),
+            (true, MediaKind::Video, TrackKind::Text, false, false),
+        ] {
+            let case = format!("alt {alt} {kind:?} on {on:?} locked {locked}");
+            let track = if on == TrackKind::Audio { on } else { TrackKind::Video };
+            let (mut p, ids) = lanes(Rational::new(30, 1), false, &[(track, false, &[(0.0, 20.0)])]);
+            let id = ids[0][0];
+            if on == TrackKind::Text {
+                p.timeline.tracks[0].kind = TrackKind::Text;
+                p.timeline.tracks[0].clips[0].content = ClipContent::Text(TextStyle::default());
+            }
+            p.timeline.tracks[0].locked = locked;
+            let m = replace_media(kind, 4.0, kind != MediaKind::Image);
+            p.media.push(m.clone());
+            let ctx = egui::Context::default();
+            let mut app = crate::saving::tests::test_app_with(ctx.clone());
+            app.set_doc(p);
+            app.timeline.pps = 100.0;
+            app.timeline.scroll = 0.0;
+            let before = app.project.clone();
+            let mut t = 0.0;
+            let modifiers = if alt { egui::Modifiers::ALT } else { egui::Modifiers::NONE };
+            let mut step = |app: &mut App, events: Vec<Event>, payload: Option<DragAsset>| {
+                t += 1.0 / 60.0;
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, bench::SCREEN)), time: Some(t), events, modifiers, ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    if let Some(pl) = payload.clone() {
+                        egui::DragAndDrop::set_payload(ctx, pl);
+                    }
+                    egui::TopBottomPanel::bottom("tl").exact_height(bench::PANEL_H).show(ctx, |ui| app.timeline_panel(ui));
+                });
+            };
+            step(&mut app, vec![Event::PointerMoved(pos2(1200.0, 700.0))], None);
+            let y = {
+                let mo = &app.timeline.motion;
+                let (top, h) = mo.rows[&mo.order[0]];
+                top + h * 0.5
+            };
+            // well inside the 20 s clip (2000 px wide)
+            let at = pos2(800.0, y);
+            step(&mut app, vec![Event::PointerMoved(at)], Some(DragAsset::Media(m.id)));
+            let up = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers };
+            step(&mut app, vec![Event::PointerMoved(at), up], Some(DragAsset::Media(m.id)));
+            let p = &app.project;
+            let c = p.find_clip(id).unwrap().1;
+            let uses = |c: &Clip| matches!(c.content, ClipContent::Media { media, .. } if media == m.id);
+            let n = p.timeline.tracks.iter().map(|t| t.clips.len()).sum::<usize>();
+            if replaced {
+                assert!(uses(c), "replaced: {case}");
+                let len = if kind == MediaKind::Image { s(20.0) } else { s(4.0) };
+                assert_eq!((c.start, c.duration), (Time::ZERO, len), "an image keeps the length: {case}");
+                assert_eq!(n, 1, "nothing inserted: {case}");
+                assert_eq!(app.doc.lock().unwrap().undo_entries().len(), 1, "one undo step: {case}");
+                app.undo();
+                app.sync_project();
+                assert_eq!(app.project, before, "{case}");
+            } else {
+                assert_eq!(c, before.find_clip(id).unwrap().1, "clip untouched: {case}");
+                assert_eq!(n, 2, "inserted as without Alt: {case}");
+            }
+        }
     }
 }

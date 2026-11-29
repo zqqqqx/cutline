@@ -257,6 +257,8 @@ Volume	Lautstärke
 Fade in	Einblenden
 Fade out	Ausblenden
 Extract audio	Ton extrahieren
+Replace clip …	Clip ersetzen …
+This file cannot replace the clip	Diese Datei kann den Clip nicht ersetzen
 Put the audio on an audio track as its own clip	Ton als eigenen Clip auf eine Audiospur legen
 Extended: {} s of silence at the end	Verlängert: {} s Stille am Ende
 Location	Speicherort

@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use cl_core::{
-    fits, gap_index, new_track_gap, EditOp, MediaKind, MediaRef, OpOutput, Time, Track, TrackId, TrackKind,
+    fits, gap_index, new_track_gap, ClipId, EditOp, MediaKind, MediaRef, OpOutput, Time, Track, TrackId, TrackKind,
 };
 use eframe::egui::{self, pos2, Pos2, Rect};
 
@@ -36,6 +36,8 @@ pub struct Target {
     pub at: Time,
     pub video: Lane,
     pub audio: Lane,
+    /// Alt over a fitting clip: the first file replaces that clip's source instead
+    pub replace: Option<ClipId>,
 }
 
 /// File in a drop operation (preview or placeholder)
@@ -79,6 +81,8 @@ pub struct Drops {
     pub timeline_rect: Option<Rect>,
     /// was the mouse pointer last (in the window) over the timeline?
     pub over_timeline: bool,
+    /// Alt held while files hover (replace a clip instead of inserting)
+    pub alt: bool,
     pub list: Vec<Pending>,
     next: u64,
 }
@@ -164,7 +168,7 @@ pub fn decide(pos_known: bool, shown: Option<Target>, over_timeline: bool, playh
     if pos_known {
         shown
     } else {
-        over_timeline.then_some(Target { at: playhead, video: Lane::Auto, audio: Lane::Auto })
+        over_timeline.then_some(Target { at: playhead, video: Lane::Auto, audio: Lane::Auto, replace: None })
     }
 }
 
@@ -209,6 +213,22 @@ fn os_cursor(_: &eframe::Frame) -> Option<((i32, i32), (i32, i32))> {
     None
 }
 
+/// Alt held: while dragging from outside no key events arrive, so ask the OS
+#[cfg(windows)]
+fn os_alt() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(key: i32) -> i16;
+    }
+    // SAFETY: plain key state query without pointers; 0x12 = VK_MENU (Alt)
+    unsafe { GetAsyncKeyState(0x12) < 0 }
+}
+
+#[cfg(not(windows))]
+fn os_alt() -> bool {
+    false
+}
+
 // ------------------------------------------------------------------ App
 
 /// Concurrent checks (ffprobe processes)
@@ -247,14 +267,15 @@ impl App {
 
     /// Per frame before drawing: capture the pointer position and hovering files.
     pub fn drops_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let (hovered, dropped, pointer) = ctx.input(|i| {
+        let (hovered, dropped, pointer, alt) = ctx.input(|i| {
             let h: Vec<PathBuf> = i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).collect();
-            (h, !i.raw.dropped_files.is_empty(), i.pointer.hover_pos())
+            (h, !i.raw.dropped_files.is_empty(), i.pointer.hover_pos(), i.modifiers.alt)
         });
         if let Some(p) = pointer {
             self.drops.over_timeline = self.drops.timeline_rect.is_some_and(|r| r.contains(p));
         }
         self.drops.pos = (!hovered.is_empty() || dropped).then(|| cursor_pos(ctx, frame)).flatten();
+        self.drops.alt = alt || (!hovered.is_empty() && os_alt());
         if !dropped {
             self.drops.target = None;
         }
@@ -284,6 +305,9 @@ impl App {
     /// Check media files in the background; with a target insert them at the spot afterward.
     pub fn start_file_drop(&mut self, ctx: &egui::Context, mut paths: Vec<PathBuf>, target: Option<Target>) {
         sort_by_name(&mut paths);
+        if target.is_some_and(|t| t.replace.is_some()) {
+            paths.truncate(1);
+        }
         let entries: Vec<Entry> = paths
             .into_iter()
             .map(|path| match self.project.media.iter().find(|m| m.path == path) {
@@ -404,7 +428,10 @@ impl App {
                 }
             }
             if let Some(t) = d.target {
-                s.place_dropped(&ids, t);
+                // the checked file does not fit the clip after all: inserted as without Alt
+                if !t.replace.zip(ids.first()).is_some_and(|(c, &m)| s.replace_clip_media(c, m)) {
+                    s.place_dropped(&ids, t);
+                }
             }
             ids.len()
         });
@@ -539,7 +566,7 @@ mod tests {
     #[test]
     fn without_position_only_over_timeline() {
         let ph = Time::from_secs_f64(4.0);
-        let shown = Some(Target { at: Time::from_secs_f64(1.0), video: Lane::Auto, audio: Lane::Auto });
+        let shown = Some(Target { at: Time::from_secs_f64(1.0), video: Lane::Auto, audio: Lane::Auto, replace: None });
         assert_eq!(decide(true, shown, false, ph), shown);
         assert_eq!(decide(true, None, true, ph), None);
         assert_eq!(decide(false, shown, false, ph), None);
@@ -651,7 +678,7 @@ mod tests {
         let video = media(MediaKind::Video, 6.0, "b.mp4");
         let tone = media(MediaKind::Audio, 3.0, "c.wav");
         let at = Time::from_secs_f64(4.0);
-        let target = Target { at, video: Lane::Auto, audio: Lane::New { index: 1, gap: 1 } };
+        let target = Target { at, video: Lane::Auto, audio: Lane::New { index: 1, gap: 1 }, replace: None };
         let d = pending(Some(target), vec![State::Ready(again), State::Failed, State::Ready(video.clone()), State::Ready(tone.clone())]);
         app.commit_file_drop(d);
 
@@ -670,6 +697,38 @@ mod tests {
         app.sync_project();
         assert_eq!(app.project.media, before.media);
         assert_eq!(app.project.timeline.tracks, before.timeline.tracks);
+    }
+
+    /// Alt-drop from outside on a clip: the first checked file replaces the clip (one undo step);
+    /// a file that turns out not to fit the clip is inserted as without Alt.
+    #[test]
+    fn alt_file_drop_replaces_the_clip() {
+        let mut app = test_app();
+        let mut p = Project::new("Replace");
+        let have = media(MediaKind::Video, 8.0, "old.mp4");
+        let mut main = Track::new(TrackKind::Video);
+        main.main = true;
+        let clip = Clip::new(ClipContent::Media { media: have.id, kind: MediaKind::Video }, Time::ZERO, Time::from_secs_f64(8.0));
+        let id = clip.id;
+        main.clips.push(clip);
+        p.timeline.tracks.push(main);
+        p.media.push(have);
+        app.set_doc(p);
+        let before = app.project.clone();
+        let target = Target { at: Time::from_secs_f64(2.0), video: Lane::Auto, audio: Lane::Auto, replace: Some(id) };
+        let new = media(MediaKind::Video, 5.0, "new.mp4");
+        app.commit_file_drop(pending(Some(target), vec![State::Ready(new.clone())]));
+        let c = app.project.find_clip(id).unwrap().1;
+        assert_eq!(c.content, ClipContent::Media { media: new.id, kind: MediaKind::Video });
+        assert_eq!(c.duration, Time::from_secs_f64(5.0));
+        assert_eq!(app.project.timeline.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), 1);
+        app.undo();
+        app.sync_project();
+        assert_eq!(app.project, before);
+        // sound does not replace a picture: inserted on an audio track instead
+        app.commit_file_drop(pending(Some(target), vec![State::Ready(media(MediaKind::Audio, 3.0, "a.wav"))]));
+        assert_eq!(app.project.find_clip(id).unwrap().1, before.find_clip(id).unwrap().1);
+        assert_eq!(app.project.timeline.tracks.iter().map(|t| t.clips.len()).sum::<usize>(), 2);
     }
 
     /// Without a target only import; all failed → nothing changed
@@ -725,6 +784,7 @@ mod tests {
             at: Time::ZERO,
             video: lane_at(&tracks, &rows, Rect::EVERYTHING, p, TrackKind::Video, 6.0),
             audio: lane_at(&tracks, &rows, Rect::EVERYTHING, p, TrackKind::Audio, 6.0),
+            replace: None,
         };
         assert!(matches!((target.video, target.audio), (Lane::New { .. }, Lane::New { .. })));
         let d = pending(Some(target), vec![State::Ready(media(MediaKind::Video, 2.0, "a.mp4")), State::Ready(media(MediaKind::Audio, 2.0, "b.wav"))]);
@@ -772,7 +832,7 @@ mod tests {
         app.project_path = Some(file.clone());
         let (tx, rx) = channel();
         let entries = (0..2).map(|i| Entry { path: PathBuf::from(format!("b{i}.png")), audio: false, state: State::Probing }).collect();
-        let target = Target { at: Time::ZERO, video: Lane::Auto, audio: Lane::Auto };
+        let target = Target { at: Time::ZERO, video: Lane::Auto, audio: Lane::Auto, replace: None };
         app.drops.list.push(Pending { target: Some(target), entries, rx });
         tx.send((0, Ok(media(MediaKind::Image, 0.0, "b0.png")))).unwrap();
         std::thread::spawn(move || tx.send((1, Ok(media(MediaKind::Image, 0.0, "b1.png")))));
