@@ -795,6 +795,9 @@ mod tests {
         r.log = vec![
             r#"INFO  export: ffmpeg -y -i "C:\Users\Jörg Müller\Videos\Urlaub Mallorca\clip 1.mp4" -c:v libx264 /home/joerg/out.mp4"#.into(),
             r"WARN  import: \\NAS-01\Medien\Urlaub Mallorca\IMG_0001.MOV: Invalid data".into(),
+            // bug: `)` and `'` in folder names ended the path, the folders after them leaked
+            r"WARN  import: D:\Videos (2024)\Urlaub Mallorca\clip.mp4: Invalid data".into(),
+            r"WARN  import: D:\Anna's Hochzeit\Ring Szene\clip.mp4".into(),
             "INFO  project: opened in 12 ms: 3 tracks · 9 clips · 4 media · 61.0 s".into(),
             "INFO  session: computer JOERG-PC, user jörg müller".into(),
         ];
@@ -805,7 +808,7 @@ mod tests {
 
     fn assert_clean(raw: &[u8]) {
         let raw = String::from_utf8_lossy(raw).to_lowercase();
-        for bad in ["jörg", "jorg", "müller", "joerg", "mallorca", "urlaub", "img_0001", "nas-01", "videos", "clip 1", r"c:\\users", "/home/"] {
+        for bad in ["jörg", "jorg", "müller", "joerg", "mallorca", "urlaub", "img_0001", "nas-01", "videos", "clip 1", r"c:\\users", "/home/", "hochzeit", "szene"] {
             assert!(!raw.contains(bad), "{bad} leaked:\n{raw}");
         }
     }
@@ -824,6 +827,10 @@ mod tests {
             // bug (review of 0.19.0): a name inside a longer word garbled the text
             ("joerg-pcs and Jörg Müllers Maximum", "joerg-pcs and Jörg Müllers Maximum"),
             ("Authorization: Bearer abcdefghijklmnop", "Authorization: Bearer ***"),
+            // bug: `)` and `'` inside folder names ended the path
+            (r"D:\Videos (2024)\Urlaub Mallorca\clip.mp4: Invalid data", "<path>.mp4: Invalid data"),
+            (r"D:\Anna's Hochzeit\Ring Szene\clip.mp4", "<path>.mp4"),
+            (r"open 'D:\a b\c.mp4' failed (D:\x\y.mov)", "open '<path>.mp4' failed (<path>.mov)"),
         ];
         for (input, want) in cases {
             assert_eq!(w.scrub(input), want, "{input}");

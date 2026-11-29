@@ -21,6 +21,40 @@
 
 **Behoben**
 
+## 0.22.1 – 2026-11-29
+
+### English
+
+**Fixed**
+- **Keyframe selection after trimming.** When trimming or undoing shifts the keyframes of a clip, the selected keyframe is deselected, so Delete no longer removes a different keyframe.
+- **Picture sooner when playback starts.** While a proxy is still being built, the build waits until the picture is there, and frames still being prepared for the stopped player no longer hold up the start; the sound also no longer starts without a picture on a busy computer.
+- **No 7-second freeze at the end of proxy parts.** When playback switches from finished proxy parts to the original video and the original is slow to start, the picture continues about a second sooner.
+- **Rescued project states are kept.** When a project could not be saved, the copy kept in its backup folder is no longer removed after 30 automatic backups; two restores in quick succession also no longer overwrite the backup of the state before them.
+- **Projects open in another window stay in place.** Renaming, deleting and moving the projects folder leave a project that another Cutline window has open alone and say so, instead of creating a second copy; renaming an older project keeps the file as it was beside it, like opening does.
+- **No leftovers after a failed archive.** When archiving fails, for example because the drive is full, the half-copied archive folder is removed.
+- **Error reports hide more of your folder names.** Folder names with brackets or an apostrophe, like "Videos (2024)" or "Anna's Wedding", are now hidden completely in reports and exported logs.
+- **Archives only take fonts, LUTs and masks along.** Archiving copies only font, LUT and mask files a project uses, never other files a project names in their place.
+- **Old program files after an update.** Files of the previous version that were still in use during cleanup are removed at a later start.
+- **Sound in sync for videos whose audio starts late.** In videos whose sound starts a moment after the picture, as in some camera and screen recordings, the sound is no longer moved forward at the start of a clip, so preview and export play it in sync with the picture, and playback no longer repeats a piece of it after a few seconds.
+- **Split again keeps word colors.** Splitting captions again keeps the colors of colored words.
+- **Colored letters in ligatures.** When a color change falls between letters a font joins into one sign, such as "fi", the export no longer draws one letter over the other.
+
+### Deutsch
+
+**Behoben**
+- **Keyframe-Auswahl nach dem Kürzen.** Verschiebt Kürzen oder Rückgängig die Keyframes eines Clips, wird der ausgewählte Keyframe abgewählt, damit Entf keinen anderen Keyframe mehr löscht.
+- **Schneller ein Bild beim Abspielen.** Wird noch ein Proxy erstellt, wartet die Erstellung, bis das Bild da ist, und Bilder, die noch für den angehaltenen Player vorbereitet werden, halten den Start nicht mehr auf; auf einem ausgelasteten Rechner startet der Ton auch nicht mehr ohne Bild.
+- **Kein 7-Sekunden-Standbild am Ende von Proxy-Teilen.** Wechselt die Wiedergabe von fertigen Proxy-Teilen zum Originalvideo und startet das Original langsam, läuft das Bild etwa eine Sekunde früher weiter.
+- **Gerettete Projektstände bleiben erhalten.** Konnte ein Projekt nicht gespeichert werden, wird die im Sicherungsordner abgelegte Kopie nicht mehr nach 30 automatischen Sicherungen entfernt; zwei schnell hintereinander wiederhergestellte Sicherungen überschreiben auch nicht mehr die Sicherung des Stands davor.
+- **In einem anderen Fenster geöffnete Projekte bleiben, wo sie sind.** Umbenennen, Löschen und das Verschieben des Projektordners lassen ein Projekt, das ein anderes Cutline-Fenster geöffnet hat, in Ruhe und melden das, statt eine zweite Kopie zu erzeugen; beim Umbenennen eines älteren Projekts bleibt die Datei wie beim Öffnen im alten Zustand daneben erhalten.
+- **Keine Reste nach fehlgeschlagenem Archivieren.** Schlägt das Archivieren fehl, etwa weil das Laufwerk voll ist, wird der halb kopierte Archivordner entfernt.
+- **Fehlerberichte verbergen mehr von deinen Ordnernamen.** Ordnernamen mit Klammern oder Apostroph wie „Videos (2024)“ oder „Anna's Hochzeit“ werden in Berichten und exportierten Protokollen jetzt vollständig verborgen.
+- **Archive nehmen nur Schriften, LUTs und Masken mit.** Das Archivieren kopiert nur Schrift-, LUT- und Maskendateien, die ein Projekt verwendet, nie andere Dateien, die ein Projekt an ihrer Stelle nennt.
+- **Alte Programmdateien nach einem Update.** Dateien der vorherigen Version, die beim Aufräumen noch in Benutzung waren, werden bei einem späteren Start entfernt.
+- **Ton synchron bei Videos mit spät beginnendem Ton.** Bei Videos, deren Ton etwas nach dem Bild beginnt, wie bei manchen Kamera- und Bildschirmaufnahmen, wird der Ton am Anfang eines Clips nicht mehr nach vorn gezogen: Vorschau und Export spielen ihn synchron zum Bild, und die Wiedergabe wiederholt nach einigen Sekunden kein Stück mehr.
+- **Neu aufteilen behält Wortfarben.** Werden Untertitel neu aufgeteilt, behalten farbige Wörter ihre Farbe.
+- **Farbige Buchstaben in Ligaturen.** Fällt ein Farbwechsel zwischen Buchstaben, die eine Schrift zu einem Zeichen verbindet, etwa „fi“, zeichnet der Export nicht mehr einen Buchstaben über den anderen.
+
 ## 0.22.0 – 2026-11-28
 
 ### English

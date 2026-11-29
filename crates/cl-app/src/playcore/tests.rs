@@ -173,6 +173,8 @@ struct World {
     still_time: f64,
     /// opened, not yet attached streams (starter thread): (ready at, job, decoder)
     opening: Vec<(f64, Open, Dec, u64, u64)>,
+    /// Time the starter thread takes to hand back an opened stream (s)
+    open_delay: f64,
     /// last shown stream frame per layer (timeline time)
     last_frame: HashMap<Lid, f64>,
     /// (wall time, place, layer, frame time) of all shown stream frames
@@ -209,6 +211,7 @@ impl World {
             still_kills: 0,
             still_time: 0.08,
             opening: Vec::new(),
+            open_delay: 0.004,
             last_frame: HashMap::new(),
             shown: Vec::new(),
             stills_shown: 0,
@@ -309,7 +312,7 @@ impl World {
                     if c.dec.fail_open {
                         self.core.open_failed(o, now);
                     } else {
-                        self.opening.push((now + 0.004, o, c.dec, self.core.quality.level as u64, c.alias));
+                        self.opening.push((now + self.open_delay, o, c.dec, self.core.quality.level as u64, c.alias));
                     }
                 }
                 if active {
@@ -1451,4 +1454,66 @@ fn stream_opened_ahead_measures_its_real_startup() {
     let s = &w.core.cur[&1];
     assert_eq!(s.key, w.key(&w.clips[0]), "switched stream runs");
     assert!((s.lead() - 1.5).abs() < 0.05, "lead {:.2} s, startup 1.5 s", s.lead());
+}
+
+/// Audit 0.22.0: under load the starter thread hands the stream back later than the sound is ready.
+/// Buffering only looked at attached streams, saw none and started the clock after 0.05 s without
+/// any picture. Now a first stream still being opened at the playhead counts as not ready (WARM_MAX stays).
+#[test]
+fn buffering_waits_for_a_stream_still_being_opened() {
+    let mut w = World::new(vec![clip(1, 0.0, 10.0)]);
+    w.open_delay = 0.3;
+    w.play();
+    w.run(0.2, DT);
+    assert_eq!(w.core.mode(), Mode::Buffering, "clock started without a picture");
+    w.run(0.4, DT);
+    assert_eq!(w.core.mode(), Mode::Playing);
+    let first = w.shown.first().unwrap();
+    assert!(first.1 < 0.05, "picture from the start: frame shown at place {}", first.1);
+}
+
+/// Audit 0.22.0: the proxy build yields while a picture is missing – while buffering, while a stream
+/// has no first frame yet (cold 4K seek) – and runs again once frames come.
+#[test]
+fn missing_picture_is_reported_until_frames_come() {
+    let mut c = clip(1, 0.0, 30.0);
+    c.dec.delay = 2.0;
+    let mut w = World::new(vec![c]);
+    w.play();
+    assert!(w.core.picture_missing(w.now()), "buffering");
+    w.run(1.0, DT);
+    assert_eq!(w.core.mode(), Mode::Playing);
+    assert!(w.core.picture_missing(w.now()), "playing without a first frame");
+    w.run(1.5, DT);
+    assert!(!w.core.picture_missing(w.now()), "frames come");
+    w.core.stop();
+    w.cmds();
+    assert!(!w.core.picture_missing(w.now()), "stopped");
+}
+
+/// Audit 0.22.0 (user log "gap max 7466 ms", proxies on): the proxy parts end, the replacement on the
+/// original stays silent and is discarded after STALL_FIRST – then the layer was blocked another
+/// RETRY_OPEN although the parts stream had ended (picture frozen 6 + 1 s + startup), and the discard was
+/// not counted as a stall in the play log. Now it is counted and reopened at once.
+#[test]
+fn silent_replacement_after_the_parts_end_is_reopened_at_once_and_counted() {
+    let mut c = clip(1, 0.0, 30.0);
+    c.dec.len = Some(7 * 30); // parts end at 7 s
+    let mut w = World::new(vec![c]);
+    w.play();
+    w.run(4.0, DT);
+    w.core.take_stats();
+    // switch to the original, needed from the parts end; this stream never delivers
+    w.clips[0].ver += 1;
+    w.clips[0].dec = Dec { never: true, ..Dec::default() };
+    w.clips[0].want_start = Some(7.0);
+    w.run(6.0, DT);
+    // the next attempt works
+    w.clips[0].dec = Dec::default();
+    w.run(6.0, DT);
+    let gap = w.gap(1, 4.0, w.now());
+    assert!(gap > STALL_FIRST, "the silent replacement held the picture: gap {gap} s");
+    assert!(gap < STALL_FIRST + 0.5, "reopened without the extra second: gap {gap} s");
+    assert!(w.core.take_stats().stalls >= 1, "discard counted as a stall");
+    assert!(w.core.pos().as_secs_f64() > 14.0);
 }

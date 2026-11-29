@@ -1431,10 +1431,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(a.first_sound().is_some());
-        std::thread::sleep(Duration::from_millis(700));
-        // comes in at the clock's place and runs on at double speed (null output: 10 ms steps)
-        let diff = a.position().as_secs_f64() - 1.0 - 2.0 * t0.elapsed().as_secs_f64();
-        assert!(diff.abs() < 0.08, "audio clock at double speed: {diff:+.3} s");
+        std::thread::sleep(Duration::from_millis(300));
+        // the clock counts timeline time: every played frame is worth two at double speed. Measured
+        // against the frames the output took, not the system time (a loaded machine feeds the
+        // null output late, which failed a release build)
+        assert_eq!(a.tl_rate * 2, a.rate);
+        let played = || a.shared.played.load(Ordering::Relaxed);
+        let (p0, pos, p1) = (played(), a.position().as_secs_f64() - 1.0, played());
+        let block = a.shared.cb_frames.load(Ordering::Relaxed).max(1) * 2;
+        let secs = |frames: u64| frames as f64 / a.tl_rate as f64;
+        assert!(p0 > 0, "sound is running");
+        assert!(pos >= secs(p0.saturating_sub(block)) - 0.001 && pos <= secs(p1) + 0.001, "audio clock at double speed: {pos:.3} s for {p0}…{p1} frames");
     }
 
     /// Before the anchor: ready as soon as the first window delivers samples (the clock waits for that)

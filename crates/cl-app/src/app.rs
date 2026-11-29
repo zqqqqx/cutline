@@ -2629,6 +2629,8 @@ impl App {
             // buffer first: the playhead starts when the frame streams are ready. The sound is
             // prepared at the same time and comes in as soon as it is there – the picture does not wait for it.
             self.core.play(self.playhead, self.revision, now);
+            // single frames of the stand still decoding would only slow down the new streams
+            self.decoder.play();
             if perf() {
                 self.perf_play = Some(PerfPlay::new("Play", self.playhead));
             }

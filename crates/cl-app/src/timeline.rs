@@ -1047,7 +1047,8 @@ pub struct TimelineState {
     /// Time (egui) of the last frame
     now: f64,
     /// Keyframe selected in the timeline: (clip, time relative to the clip start)
-    key: Option<(ClipId, Time)>,
+    /// and the clip's key times when it was picked
+    key: Option<(ClipId, Time, Vec<Time>)>,
 }
 
 impl TimelineState {
@@ -2934,7 +2935,7 @@ impl App {
                             Drag::Key { clip, from, to, .. } if *clip == c.id => Some((*from, *to)),
                             _ => None,
                         };
-                        let picked = self.timeline.key.filter(|k| k.0 == c.id).map(|k| k.1);
+                        let picked = self.timeline.key.as_ref().filter(|k| k.0 == c.id).map(|k| k.1);
                         for kt in c.keyframes.times() {
                             let shown = moving.filter(|m| near(m.0, kt)).map_or(kt, |m| m.1);
                             let kx = tx(s + shown.as_secs_f64());
@@ -3380,14 +3381,15 @@ impl App {
         resp.context_menu(|ui| self.timeline_menu(ui));
     }
 
-    /// Set the playhead (click); `clamp` limits it to the project end.
-    /// Keyframe selected in the timeline, while its clip is the only selection and still has it
+    /// Keyframe selected in the timeline, while its clip is the only selection and the clip's key
+    /// times are those it was picked among (a trim or undo that shifts them drops it; a new value
+    /// for a key keeps it)
     fn selected_key(&self) -> Option<(ClipId, Time)> {
-        let (clip, t) = self.timeline.key?;
-        let ok = self.selected == Some(clip)
+        let (clip, t, times) = self.timeline.key.as_ref()?;
+        let ok = self.selected == Some(*clip)
             && self.sel_extra.is_empty()
-            && self.project.find_clip(clip).is_some_and(|(_, c)| c.keyframes.times().iter().any(|k| (k.0 - t.0).abs() < 1000));
-        ok.then_some((clip, t))
+            && self.project.find_clip(*clip).is_some_and(|(_, c)| c.keyframes.times() == *times);
+        ok.then_some((*clip, *t))
     }
     /// Esc: drop the keyframe selection first, the clip stays selected; `false` = none was selected
     pub(crate) fn clear_key(&mut self) -> bool {
@@ -3398,8 +3400,9 @@ impl App {
     /// Select the keyframe at `t` of `clip`; the playhead goes onto it, so the inspector edits it
     fn select_key(&mut self, clip: ClipId, t: Time) {
         self.select_only(Some(clip));
-        self.timeline.key = Some((clip, t));
+        self.timeline.key = None;
         if let Some((_, c)) = self.project.find_clip(clip) {
+            self.timeline.key = Some((clip, t, c.keyframes.times()));
             let at = c.start + t;
             self.stop_playback();
             self.playhead = at;
@@ -3431,6 +3434,7 @@ impl App {
         self.apply(EditOp::SetKeyframes { clip, keyframes });
         true
     }
+    /// Set the playhead (click); `clamp` limits it to the project end.
     fn set_playhead_ui(&mut self, t: Time, clamp: bool) {
         let fps = self.project.settings.fps;
         if self.playing {
@@ -6008,7 +6012,7 @@ mod tests {
             x += 3.0;
             assert!(x < 900.0, "no diamond to click");
         }
-        assert_eq!(app.timeline.key, Some((id, s(1.0))), "first diamond = key at 1 s");
+        assert_eq!(app.selected_key(), Some((id, s(1.0))), "first diamond = key at 1 s");
         assert_eq!(app.selected_key(), Some((id, s(1.0))));
         assert_eq!(app.playhead, s(2.0), "playhead on the key");
         assert_eq!(app.selection(), vec![id]);
@@ -6055,11 +6059,39 @@ mod tests {
         // a second Esc the clip
         assert!(app.selected_key().is_some());
         step(&mut app, vec![Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
-        assert_eq!(app.timeline.key, None);
+        assert!(app.timeline.key.is_none());
         app.select_key(id, s(3.0));
         app.run_action(&ctx, "escape");
         assert_eq!((app.selected_key(), app.selection()), (None, vec![id]), "clip stays selected");
         app.run_action(&ctx, "escape");
         assert!(app.selection().is_empty());
+    }
+
+    /// Keys at 1 s and 2 s, the 1 s one selected: a new value for it keeps the selection; trimming
+    /// the start by 1 s shifts the 2 s key onto 1 s – the selection goes (before, that other key
+    /// showed as selected and „delete“ removed it), and „delete“ removes the clip as usual
+    #[test]
+    fn keyframe_selection_goes_when_a_trim_shifts_the_keys() {
+        let s = Time::from_secs_f64;
+        let (mut p, ids) = lanes(Rational::new(30, 1), false, &[(TrackKind::Video, false, &[(1.0, 4.0)])]);
+        let id = ids[0][0];
+        let k = &mut p.timeline.tracks[0].clips[0].keyframes;
+        k.set(Prop::X, s(1.0), 10.0);
+        k.set(Prop::X, s(2.0), 20.0);
+        let ctx = egui::Context::default();
+        let mut app = crate::saving::tests::test_app_with(ctx.clone());
+        app.set_doc(p);
+        app.select_key(id, s(1.0));
+        assert_eq!(app.selected_key(), Some((id, s(1.0))));
+        let mut k = app.project.find_clip(id).unwrap().1.keyframes.clone();
+        k.set(Prop::X, s(1.0), 99.0);
+        app.apply(EditOp::SetKeyframes { clip: id, keyframes: k });
+        assert_eq!(app.selected_key(), Some((id, s(1.0))), "new value, same key: still selected");
+
+        app.apply(EditOp::TrimClip { clip: id, edge: Edge::Start, to: s(2.0) });
+        assert_eq!(app.project.find_clip(id).unwrap().1.keyframes.times(), vec![s(0.0), s(1.0)], "keys shifted");
+        assert_eq!(app.selected_key(), None, "the picked key is not at 1 s any more");
+        app.run_action(&ctx, "delete");
+        assert!(app.project.find_clip(id).is_none(), "delete acts on the clip as without a key");
     }
 }

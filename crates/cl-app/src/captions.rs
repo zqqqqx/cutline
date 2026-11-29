@@ -416,21 +416,32 @@ impl App {
 
     /// Insert recognized lines as captions (own track, chosen style)
     pub fn add_caption_segments(&mut self, segs: &[cl_analyze::asr::Segment], offset: Time) -> usize {
+        self.add_colored_segments(segs, offset, &[])
+    }
+
+    /// [`Self::add_caption_segments`] with the own colors of each line's non-space characters
+    /// (`colors[i]` for `segs[i]`, in order; missing = none)
+    fn add_colored_segments(&mut self, segs: &[cl_analyze::asr::Segment], offset: Time, colors: &[Vec<Option<[u8; 4]>>]) -> usize {
         // track and lines as ONE undo step
         self.one_step(|app| {
             let Some(t) = app.new_caption_track() else { return 0 };
             let ops: Vec<EditOp> = segs
                 .iter()
+                .enumerate()
                 // checked after rounding to µs: one empty line would fail the whole batch
-                .filter(|s| Time::from_secs_f64(s.end - s.start) > Time::ZERO)
-                .map(|s| EditOp::AddClip {
-                    track: Some(t),
-                    clip: app.caption_clip(
+                .filter(|(_, s)| Time::from_secs_f64(s.end - s.start) > Time::ZERO)
+                .map(|(i, s)| {
+                    let mut clip = app.caption_clip(
                         &s.text,
                         offset + Time::from_secs_f64(s.start),
                         Time::from_secs_f64(s.end - s.start),
                         s.words.iter().map(|w| Time::from_secs_f64(w - s.start)).collect(),
-                    ),
+                    );
+                    if let (Some(own), ClipContent::Text(st)) = (colors.get(i), &mut clip.content) {
+                        let v = spread_colors(&st.text, &mut own.iter().copied());
+                        st.set_char_colors(&v);
+                    }
+                    EditOp::AddClip { track: Some(t), clip }
                 })
                 .collect();
             let n = ops.len();
@@ -837,9 +848,15 @@ impl App {
             .collect();
         let p = self.caption_preset();
         let new = cl_analyze::asr::resegment(&segs, p.max_chars, p.max_dur);
+        // the words only move between lines: their letters keep their colors in order
+        let mut own = items.iter().flat_map(|c| {
+            let s = style_of(c);
+            s.text.chars().zip(s.char_colors()).filter(|(ch, _)| !ch.is_whitespace()).map(|(_, col)| col).collect::<Vec<_>>()
+        });
+        let colors: Vec<Vec<_>> = new.iter().map(|s| own.by_ref().take(s.text.chars().filter(|c| !c.is_whitespace()).count()).collect()).collect();
         let mut ops: Vec<EditOp> = items.iter().map(|c| EditOp::RemoveClip { clip: c.id }).collect();
         self.apply_batch(std::mem::take(&mut ops));
-        let n = self.add_caption_segments(&new, Time::ZERO);
+        let n = self.add_colored_segments(&new, Time::ZERO, &colors);
         self.toast(format!("{} {n} {}", icon::CHECK, crate::tr("lines")));
     }
 }
@@ -905,6 +922,11 @@ fn karaoke_words(c: &Clip) -> Vec<Time> {
         ClipContent::Text(TextStyle { text, karaoke: Some(k), .. }) => k.starts(text, c.duration),
         _ => Vec::new(),
     }
+}
+
+/// Own color per character of `text`: spaces none, the other characters the next ones of `own`
+fn spread_colors(text: &str, own: &mut impl Iterator<Item = Option<[u8; 4]>>) -> Vec<Option<[u8; 4]>> {
+    text.chars().map(|ch| if ch.is_whitespace() { None } else { own.next().flatten() }).collect()
 }
 
 fn style_of(c: &Clip) -> TextStyle {
@@ -1180,6 +1202,36 @@ pub(crate) mod tests {
                 list_frame(&mut app, &ctx, Vec::new());
             }
             eprintln!("{n} captions: {:.2} ms per frame", t.elapsed().as_secs_f64() * 1000.0 / frames as f64);
+        }
+    }
+
+    /// „Split again“ only moves words between lines: colored words keep their colors, also when a
+    /// line is cut inside a colored part
+    #[test]
+    fn split_again_keeps_word_colors() {
+        let (red, blue) = ([255, 0, 0, 255], [0, 0, 255, 255]);
+        let mut app = crate::saving::tests::test_app();
+        app.set_doc(Project::new("k"));
+        let seg = |a: f64, b: f64, t: &str| cl_analyze::asr::Segment { start: a, end: b, text: t.into(), words: Vec::new() };
+        // whole seconds per word (estimated by letter count): no rounding overlap between the new lines
+        app.add_caption_segments(&[seg(0.0, 14.0, "one two three"), seg(14.0, 24.0, "four five")], Time::ZERO);
+        let items = app.caption_clips();
+        let mut ops = Vec::new();
+        for (c, (part, color)) in items.iter().zip([(4..13, red), (5..9, blue)]) {
+            let mut n = c.clone();
+            let ClipContent::Text(s) = &mut n.content else { panic!() };
+            s.color_chars(part, Some(color));
+            ops.push(EditOp::ReplaceClip { clip: n });
+        }
+        app.apply_batch(ops);
+        app.settings.caption_preset = "word".into();
+        let items = app.caption_clips();
+        app.resegment_captions(&items);
+        let got: Vec<(String, Vec<Option<[u8; 4]>>)> = app.caption_clips().iter().map(|c| (text_of(c), style_of(c).char_colors())).collect();
+        let want = [("one", None), ("two", Some(red)), ("three", Some(red)), ("four", None), ("five", Some(blue))];
+        assert_eq!(got.len(), want.len(), "{got:?}");
+        for ((text, colors), (w, col)) in got.iter().zip(want) {
+            assert_eq!((text.as_str(), colors.as_slice()), (w, vec![col; w.len()].as_slice()));
         }
     }
 

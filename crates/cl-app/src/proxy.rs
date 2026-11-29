@@ -309,8 +309,19 @@ pub fn want_pause(paused: bool, playing: bool, behind: bool, idle: Duration) -> 
     idle < if paused { RESUME_AFTER } else { PAUSE_WITHIN }
 }
 
+/// Playback is starting or waits for a picture (`PlayCore::picture_missing`): not latched – once frames
+/// come the build may run again (a Play used to resume a build a click had just paused, right while the
+/// new stream sought in the same source)
+static PICTURE_MISSING: AtomicBool = AtomicBool::new(false);
+
+/// From the UI thread each frame, see [`PICTURE_MISSING`]
+pub fn set_picture_missing(missing: bool) {
+    PICTURE_MISSING.store(missing, Ordering::Relaxed);
+}
+
 fn pause_now(paused: bool) -> bool {
-    USER_PAUSED.load(Ordering::Relaxed) || want_pause(paused, PLAYING.load(Ordering::Relaxed), BEHIND.load(Ordering::Relaxed), idle())
+    let behind = BEHIND.load(Ordering::Relaxed) || PICTURE_MISSING.load(Ordering::Relaxed);
+    USER_PAUSED.load(Ordering::Relaxed) || want_pause(paused, PLAYING.load(Ordering::Relaxed), behind, idle())
 }
 
 // ------------------------------------------------------------------ Build
@@ -1069,6 +1080,7 @@ impl App {
     pub fn ensure_proxies(&mut self, ctx: &egui::Context) {
         let _s = crate::app::section("Proxies");
         set_play_state(self.playing, !self.settings.auto_quality || self.core.quality.level > 0);
+        set_picture_missing(self.core.picture_missing(self.core_now()));
         // keep in the pause: otherwise Play at the same place would choose the parts anew (other first
         // part = other key) and open a new stream instead of continuing
         if (!self.core.streaming() && self.core.mode() != crate::playcore::Mode::Pause) || self.proxy_picks.len() > 512 {

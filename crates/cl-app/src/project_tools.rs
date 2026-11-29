@@ -68,14 +68,21 @@ pub fn move_backups(old: &Path, new: &Path) {
 pub fn write_backup(project: &Path, json: &str, keep: usize) -> std::io::Result<PathBuf> {
     let dir = backup_dir(project);
     std::fs::create_dir_all(&dir)?;
-    let stamp = SystemTime::now()
+    // milliseconds (older backups: seconds), and never over an existing one: two restores in one
+    // second must not overwrite the backup of the state before the first
+    let mut stamp = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_millis())
         .unwrap_or(0);
+    while dir.join(format!("{stamp}.cutline")).exists() {
+        stamp += 1;
+    }
     let p = dir.join(format!("{stamp}.cutline"));
     paths::write_atomic(&p, json)?;
-    // only rotate in our own folder: the old one can contain other projects' backups
-    for (old, _) in backups_in(&dir).into_iter().skip(keep.max(1)) {
+    // only rotate in our own folder: the old one can contain other projects' backups.
+    // Only plain backups (digits only): rescued `unsaved-…`/`exit-…` states are never removed.
+    let plain = |p: &Path| p.file_stem().is_some_and(|s| s.to_string_lossy().bytes().all(|b| b.is_ascii_digit()));
+    for (old, _) in backups_in(&dir).into_iter().filter(|(p, _)| plain(p)).skip(keep.max(1)) {
         let _ = std::fs::remove_file(old);
     }
     Ok(p)
@@ -132,6 +139,19 @@ pub fn archive(p: &Project, fonts: &[PathBuf], dest_root: &Path) -> Result<PathB
         })
         .find(|d| !d.exists())
         .unwrap();
+    // the folder is always new: a failed archive takes its half-copied media away again
+    archive_into(p, fonts, &dir, &safe).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&dir);
+    })
+}
+
+/// Only files of these types are taken along: a project (or an MCP client) can name any file as
+/// font, LUT or mask, and the archive must not carry private files out.
+fn has_ext(p: &Path, exts: &[&str]) -> bool {
+    p.extension().is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+
+fn archive_into(p: &Project, fonts: &[PathBuf], dir: &Path, safe: &str) -> Result<PathBuf, String> {
     let media_dir = dir.join("Media");
     std::fs::create_dir_all(&media_dir).map_err(|e| e.to_string())?;
     let mut out = p.clone();
@@ -157,8 +177,9 @@ pub fn archive(p: &Project, fonts: &[PathBuf], dest_root: &Path) -> Result<PathB
     // files the clips point to (cutout mask under Generated/, LUT), each copied once
     let mut copied = std::collections::HashMap::<String, String>::new();
     for c in out.timeline.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-        for f in [&mut c.fx.cutout, &mut c.fx.lut].into_iter().flatten() {
-            if !copied.contains_key(f.as_str()) && Path::new(f.as_str()).is_file() {
+        for (f, exts) in [(&mut c.fx.cutout, &["mkv"][..]), (&mut c.fx.lut, &["cube", "3dl"][..])] {
+            let Some(f) = f else { continue };
+            if !copied.contains_key(f.as_str()) && Path::new(f.as_str()).is_file() && has_ext(Path::new(f.as_str()), exts) {
                 copied.insert(f.clone(), copy(Path::new(f.as_str()))?.to_string_lossy().into_owned());
             }
             if let Some(t) = copied.get(f.as_str()) {
@@ -170,7 +191,7 @@ pub fn archive(p: &Project, fonts: &[PathBuf], dest_root: &Path) -> Result<PathB
         let fd = dir.join("Fonts");
         std::fs::create_dir_all(&fd).map_err(|e| e.to_string())?;
         out.project_fonts.clear();
-        for f in fonts.iter().filter(|f| f.is_file()) {
+        for f in fonts.iter().filter(|f| f.is_file() && has_ext(f, &["ttf", "otf", "ttc", "woff2"])) {
             let t = fd.join(f.file_name().unwrap_or_default());
             std::fs::copy(f, &t).map_err(|e| e.to_string())?;
             out.project_fonts.push(t);
@@ -178,7 +199,7 @@ pub fn archive(p: &Project, fonts: &[PathBuf], dest_root: &Path) -> Result<PathB
     }
     paths::write_atomic(&dir.join(format!("{safe}.cutline")), out.to_json())
         .map_err(|e| e.to_string())?;
-    Ok(dir)
+    Ok(dir.to_path_buf())
 }
 
 impl App {
@@ -467,6 +488,33 @@ mod tests {
         assert_eq!(backups_in(&backup_dir(&c)).len(), 1);
     }
 
+    /// Bug: the rotation counted rescued states (`unsaved-…`, `exit-…`) as backups and deleted
+    /// them after 30 backups; and two backups in one second (two quick restores) shared a name,
+    /// so the second overwrote the state before the first.
+    #[test]
+    fn rotation_keeps_rescued_states_and_names_never_collide() {
+        let home = crate::paths::TestHome::new();
+        let proj = home.path().join("Film.cutline");
+        let dir = backup_dir(&proj);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        // oldest of all: a rescued state, and a backup named in seconds (before 0.22.1)
+        for (n, age) in [("exit-1", 2), ("unsaved-2", 2), ("1700000000", 1)] {
+            let p = dir.join(format!("{n}.cutline"));
+            std::fs::write(&p, "{}").unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(old - Duration::from_secs(age)).unwrap();
+        }
+        assert_eq!(list_backups(&proj)[0].0, dir.join("1700000000.cutline"), "old names stay readable");
+        let a = write_backup(&proj, "{\"a\":1}", 2).unwrap();
+        let b = write_backup(&proj, "{\"b\":1}", 2).unwrap();
+        assert_ne!(a, b, "two backups at once keep both");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "{\"a\":1}");
+        // keep 2: the two new ones stay, the old plain one goes, the rescued states stay
+        assert!(!dir.join("1700000000.cutline").exists());
+        assert!(dir.join("exit-1.cutline").is_file() && dir.join("unsaved-2.cutline").is_file());
+        assert_eq!(list_backups(&proj).len(), 4);
+    }
+
     #[test]
     fn backups_rotate_and_archive_copies() {
         let home = crate::paths::TestHome::new();
@@ -553,6 +601,68 @@ mod tests {
         assert_eq!(std::fs::read(clips[0].fx.cutout.as_deref().unwrap()).unwrap(), b"mask");
         assert_eq!(clips[0].fx.cutout, clips[1].fx.cutout, "a shared mask is copied once");
         assert_eq!(std::fs::read_dir(out.join("Media")).unwrap().count(), 3, "clip, mask, LUT");
+    }
+
+    fn video(path: PathBuf) -> cl_core::MediaRef {
+        serde_json::from_value(serde_json::json!({
+            "id": cl_core::MediaId::new(), "path": path, "kind": "Video", "duration": 1000000,
+            "width": 2, "height": 2, "fps": null, "has_audio": false, "video_codec": null, "audio_codec": null
+        }))
+        .unwrap()
+    }
+
+    /// Bug: a failed archive (disk full, unreadable source) left its half-copied folder behind.
+    #[test]
+    fn failed_archive_leaves_no_folder() {
+        let home = crate::paths::TestHome::new();
+        let src = home.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.mp4"), b"1").unwrap();
+        std::fs::write(src.join("b.mp4"), b"2").unwrap();
+        let mut p = Project::new("Film");
+        p.media = vec![video(src.join("a.mp4")), video(src.join("b.mp4"))];
+        // the second medium cannot be read
+        #[cfg(windows)]
+        let _hold = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::File::options().read(true).share_mode(0).open(src.join("b.mp4")).unwrap()
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(src.join("b.mp4"), std::fs::Permissions::from_mode(0)).unwrap();
+        }
+        let out = home.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        assert!(archive(&p, &[], &out).is_err());
+        assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "no half-copied folder");
+    }
+
+    /// Bug: the archive copied any file the project named as font, LUT or mask (an MCP client or
+    /// a received project could name a private key), so it left the machine with the archive.
+    #[test]
+    fn archive_copies_only_fonts_luts_and_masks() {
+        let home = crate::paths::TestHome::new();
+        let src = home.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("clip.mp4"), b"1").unwrap();
+        std::fs::write(src.join("secret.txt"), b"key").unwrap();
+        let m = video(src.join("clip.mp4"));
+        let mut c = cl_core::Clip::new(
+            cl_core::ClipContent::Media { media: m.id, kind: cl_core::MediaKind::Video },
+            cl_core::Time::from_secs_f64(0.0),
+            cl_core::Time::from_secs_f64(1.0),
+        );
+        let secret = src.join("secret.txt").to_string_lossy().into_owned();
+        (c.fx.cutout, c.fx.lut) = (Some(secret.clone()), Some(secret.clone()));
+        let mut t = cl_core::Track::new(cl_core::TrackKind::Video);
+        t.clips.push(c);
+        let mut p = Project::new("Film");
+        p.media.push(m);
+        p.timeline.tracks.push(t);
+        let out = archive(&p, &[src.join("secret.txt")], &home.path().join("out")).unwrap();
+        assert_eq!(std::fs::read_dir(out.join("Media")).unwrap().count(), 1, "only the clip");
+        assert_eq!(std::fs::read_dir(out.join("Fonts")).unwrap().count(), 0);
     }
 
     #[test]

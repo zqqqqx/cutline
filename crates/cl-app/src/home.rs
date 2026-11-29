@@ -761,28 +761,10 @@ impl App {
                 keep = false;
             }
             if save && !name.trim().is_empty() {
-                if let Some(proj) = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| Project::from_json(&s).ok())
-                {
-                    let mut proj = proj;
-                    let old = std::mem::replace(&mut proj.name, name.trim().to_string());
-                    if let Err(e) = paths::write_atomic(&path, proj.to_json()) {
-                        self.toast_err(e.to_string());
-                    } else {
-                        let mut now = path.clone();
-                        // rename the file in the project folder too
-                        if path.starts_with(paths::projects_dir()) {
-                            let np = path.with_file_name(format!("{}.cutline", paths::safe_name(&proj.name)));
-                            if !np.exists() && std::fs::rename(&path, &np).is_ok() {
-                                let _ = std::fs::rename(thumb_path(&path), thumb_path(&np));
-                                crate::project_tools::move_backups(&path, &np);
-                                self.settings.recent.retain(|r| r != &path);
-                                now = np;
-                            }
-                        }
-                        crate::exports::rename_project(&path, &now, &old, &proj.name);
-                    }
+                match rename_project(&path, name.trim()) {
+                    Ok(Some(now)) if now != path => self.settings.recent.retain(|r| r != &path),
+                    Ok(_) => {}
+                    Err(e) => self.toast_err(e),
                 }
                 self.home.refresh();
             } else if keep && !save {
@@ -799,6 +781,12 @@ impl App {
                 ui.label(RichText::new(paths::shown(&paths::data_dir().join(cl_core::legacy::TRASH_DIR))).small().color(theme::TEXT_DIM()));
                 crate::dialog::footer(ui, |ui| {
                     if ui.add(theme::danger("Delete")).clicked() {
+                        close = true;
+                        // the other window would write the file again at once
+                        if paths::lock_held_by_other(&paths::lock_path(&path), std::process::id()) {
+                            self.toast_err(paths::OPEN_ELSEWHERE);
+                            return;
+                        }
                         let trash = paths::data_dir().join(cl_core::legacy::TRASH_DIR);
                         let _ = std::fs::create_dir_all(&trash);
                         let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
@@ -810,7 +798,6 @@ impl App {
                             self.settings.save();
                             self.toast("Project moved to trash");
                         }
-                        close = true;
                     }
                     if ui.add(theme::secondary("Cancel")).clicked() {
                         close = true;
@@ -823,6 +810,35 @@ impl App {
             }
         }
     }
+}
+
+/// Rename a project on disk: the name inside the file and, in the projects folder, the file
+/// itself. `Ok(Some(path afterwards))`, `Ok(None)` for an unreadable file. Refused while
+/// another window holds the lock (it would write the old file again).
+fn rename_project(path: &Path, name: &str) -> Result<Option<PathBuf>, String> {
+    if paths::lock_held_by_other(&paths::lock_path(path), std::process::id()) {
+        return Err(paths::OPEN_ELSEWHERE.into());
+    }
+    let Some(mut proj) = std::fs::read_to_string(path).ok().and_then(|s| Project::from_json(&s).ok()) else {
+        return Ok(None);
+    };
+    let old = std::mem::replace(&mut proj.name, name.to_string());
+    // an old project keeps the file as it was beside the converted one, as when it is opened
+    crate::loading::convert_old_file(path, &proj)
+        .and_then(|done| if done { Ok(()) } else { paths::write_atomic(path, proj.to_json()) })
+        .map_err(|e| e.to_string())?;
+    let mut now = path.to_path_buf();
+    // rename the file in the project folder too
+    if path.starts_with(paths::projects_dir()) {
+        let np = path.with_file_name(format!("{}.cutline", paths::safe_name(&proj.name)));
+        if !np.exists() && std::fs::rename(path, &np).is_ok() {
+            let _ = std::fs::rename(thumb_path(path), thumb_path(&np));
+            crate::project_tools::move_backups(path, &np);
+            now = np;
+        }
+    }
+    crate::exports::rename_project(path, &now, &old, &proj.name);
+    Ok(Some(now))
 }
 
 fn project_menu(ui: &mut egui::Ui, path: &Path, action: &mut Option<(&'static str, PathBuf)>) {
@@ -870,5 +886,29 @@ mod scan_tests {
         let e = scan_projects(dir.path(), &[], &cache);
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].name, "Second version");
+    }
+
+    /// Bug: renaming on the start page ignored another window's lock (that window wrote the
+    /// old file again: two projects) and rewrote an old project without its `.v6` copy.
+    #[test]
+    fn rename_respects_lock_and_keeps_old_version() {
+        let home = crate::paths::TestHome::new();
+        let f = home.path().join("x").join("Film.cutline");
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let v6 = Project::new("Film").to_json().replace(&format!("\"schema_version\": {}", cl_core::PROJECT_SCHEMA_VERSION), "\"schema_version\": 6");
+        std::fs::write(&f, &v6).unwrap();
+        let mut other = crate::paths::other_window_lock(&f);
+        let r = rename_project(&f, "Film final");
+        let _ = other.kill();
+        let _ = other.wait();
+        assert_eq!(r, Err(paths::OPEN_ELSEWHERE.to_string()));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), v6, "file untouched");
+        // lock gone: renamed and converted, the old file stays beside it
+        std::fs::remove_file(paths::lock_path(&f)).unwrap();
+        assert_eq!(rename_project(&f, "Film final"), Ok(Some(f.clone())));
+        assert_eq!(std::fs::read_to_string(f.with_extension("cutline.v6")).unwrap(), v6);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert_eq!(Project::file_version(&text), Some(cl_core::PROJECT_SCHEMA_VERSION));
+        assert_eq!(Project::from_json(&text).unwrap().name, "Film final");
     }
 }

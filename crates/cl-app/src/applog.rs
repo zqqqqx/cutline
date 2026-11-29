@@ -323,7 +323,7 @@ fn anon_names(s: &str) -> String {
 
 /// Redact content (for messages, export errors and the exported log; logs
 /// end up in public issues): names in „…“ become `***`, paths (`C:\`, `C:/`, `\\`, `~/`, `~\` or
-/// `/` at a word start, up to the line end or `: `, ` · `, `"`, `'`, `)`, `“`) become `<path>` with extension,
+/// `/` at a word start, up to the line end or `: `, ` · `, `"`, `“`, a closing `'` or an unmatched `)`) become `<path>` with extension,
 /// single file names `<file>` with extension.
 pub fn anon(s: &str) -> String {
     anon_names(&anon_paths(s))
@@ -372,14 +372,25 @@ fn anon_paths(s: &str) -> String {
             i += 1;
             continue;
         }
+        // `'` and `)` are normal in folder names (`Anna's`, `New folder (2)`): they end the path only
+        // when it started after a `'`, or when no `(` inside the path is still open
+        let quoted = i > 0 && b[i - 1] == b'\'';
+        let mut open = 0usize;
         let mut e = i + 1;
         while e < b.len()
-            && !matches!(b[e], b'\n' | b'\r' | b'"' | b'\'' | b')')
+            && !matches!(b[e], b'\n' | b'\r' | b'"')
+            && !(b[e] == b'\'' && quoted)
+            && !(b[e] == b')' && open == 0)
             && !(b[e] == b':' && matches!(b.get(e + 1), None | Some(b' ')))
             && !b[e..].starts_with("“".as_bytes())
             && !b[e..].starts_with("”".as_bytes())
             && !b[e..].starts_with(" · ".as_bytes())
         {
+            match b[e] {
+                b'(' => open += 1,
+                b')' => open -= 1,
+                _ => {}
+            }
             e += 1;
         }
         let name = s[i..e].trim_end().rsplit(['/', '\\']).next().unwrap_or_default();

@@ -465,6 +465,10 @@ impl McpServer {
                 for (i, raw) in ops.iter().enumerate() {
                     let op: EditOp = serde_json::from_value(raw.clone())
                         .map_err(|e| ToolErr(format!("Op {i}: {e}")))?;
+                    // any file as "font" would leave the machine with the next archive; no tool needs it
+                    if matches!(op, EditOp::AddProjectFont { .. }) {
+                        return Err(ToolErr(format!("Op {i}: add_project_font is not allowed")));
+                    }
                     results.push(json!(self
                         .apply(op)
                         .map_err(|ToolErr(e)| ToolErr(format!("Op {i}: {e}")))?));
@@ -1100,6 +1104,10 @@ mod tests {
         let r = call(&s, "apply_ops", json!({"ops":[{"op":"rename","name":"A"},{"op":"zaubern"}]}));
         assert!(r["content"][0]["text"].as_str().unwrap().starts_with("Op 1"));
         assert_eq!(call(&s, "apply_ops", json!({"ops":"x"}))["isError"], true);
+        // bug: any file could be added as project font and was then copied into the archive
+        let r = call(&s, "apply_ops", json!({"ops":[{"op":"add_project_font","path":"C:/Users/x/.ssh/id_ed25519"}]}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert!(s.doc.lock().unwrap().project().project_fonts.is_empty());
     }
 
     #[test]

@@ -499,17 +499,26 @@ const OLD_LIST: &str = ".update-old.txt";
 /// Remove leftovers of an earlier update: only the files listed in [`OLD_LIST`].
 pub fn cleanup_old(dir: &Path) {
     if let Ok(list) = std::fs::read_to_string(dir.join(OLD_LIST)) {
+        // files still in use (another window runs from `cutline.exe.old`) stay listed for the next start
+        let mut left = String::new();
         for line in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let rel = Path::new(line);
             // only relative paths without `..` – delete nothing outside the program folder.
             if rel
                 .components()
                 .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && std::fs::remove_file(dir.join(rel)).is_err()
+                && dir.join(rel).exists()
             {
-                let _ = std::fs::remove_file(dir.join(rel));
+                left.push_str(line);
+                left.push('\n');
             }
         }
-        let _ = std::fs::remove_file(dir.join(OLD_LIST));
+        let _ = if left.is_empty() {
+            std::fs::remove_file(dir.join(OLD_LIST))
+        } else {
+            std::fs::write(dir.join(OLD_LIST), left)
+        };
     }
     let _ = std::fs::remove_dir_all(dir.join(".update-staging"));
 }
@@ -658,6 +667,24 @@ mod tests {
         assert!(!app.join("cutline.exe.old").exists());
         assert!(!app.join("plugins/basis/plugin.toml.old").exists());
         assert!(app.join("cutline.exe").exists());
+    }
+
+    /// Bug: a listed file that could not be removed (another window still runs from it) was
+    /// dropped from the list with the rest, so it was never cleaned up again.
+    #[test]
+    fn cleanup_keeps_files_still_in_use_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        std::fs::write(app.join("a.dll.old"), b"x").unwrap();
+        // a directory cannot be removed as a file: stands for a running exe on every system
+        std::fs::create_dir(app.join("cutline.exe.old")).unwrap();
+        std::fs::write(app.join(OLD_LIST), "a.dll.old\ncutline.exe.old\ngone.old\n").unwrap();
+        cleanup_old(app);
+        assert!(!app.join("a.dll.old").exists());
+        assert_eq!(std::fs::read_to_string(app.join(OLD_LIST)).unwrap(), "cutline.exe.old\n");
+        std::fs::remove_dir(app.join("cutline.exe.old")).unwrap();
+        cleanup_old(app);
+        assert!(!app.join(OLD_LIST).exists());
     }
 
     #[test]

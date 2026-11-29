@@ -304,8 +304,8 @@ pub struct PlayCore<S: Source> {
     cur: HashMap<Lid, Slot<S>>,
     /// Replacement with a new key (edit, quality, catching up): shows only once it delivers
     next: HashMap<Lid, Slot<S>>,
-    /// Opening requested: (key, as replacement, running number)
-    opening: HashMap<Lid, (u64, bool, u64)>,
+    /// Opening requested: (key, as replacement, running number, timeline place of its first frame)
+    opening: HashMap<Lid, (u64, bool, u64, Time)>,
     seq: u64,
     /// reopen on purpose from this place
     reopen: HashMap<Lid, Time>,
@@ -504,6 +504,20 @@ impl<S: Source> PlayCore<S> {
             Mode::Buffering => true,
             Mode::Playing => false,
             Mode::Stopped | Mode::Pause => self.requested.iter().any(|(id, (k, _))| self.shown.get(id) != Some(k)),
+        }
+    }
+
+    /// Playback is starting or a layer at the playhead has no picture coming: buffering, a stream
+    /// without its first frame, or an ended/stalled stream whose replacement has nothing yet. Background
+    /// work (proxy build) yields meanwhile; the automatic quality ignores it (a smaller size would only
+    /// start yet another stream).
+    pub fn picture_missing(&self, now: f64) -> bool {
+        match self.mode {
+            Mode::Buffering => true,
+            Mode::Playing => self.cur.iter().any(|(id, s)| {
+                s.t0 <= self.pos && (s.taken == 0 || s.ended || s.stalled(now)) && !self.next.get(id).is_some_and(|n| n.taken > 0)
+            }),
+            Mode::Stopped | Mode::Pause => false,
         }
     }
 
@@ -708,6 +722,11 @@ impl<S: Source> PlayCore<S> {
             any = true;
             ready &= s.taken > 0;
         }
+        // a first stream at the playhead still on its way from the starter thread counts as not ready
+        // (otherwise the clock started after 0.05 s without any picture); WARM_MAX still applies
+        if self.opening.iter().any(|(id, (_, replace, _, at))| !replace && *at <= pos && !self.cur.contains_key(id)) {
+            (any, ready) = (true, false);
+        }
         let waited = t.now - self.warm_since;
         // first sound still on its way: do not start on system time, or the sound would chase the clock
         let audio_late = t.audio == AudioIn::Loading && waited < AUDIO_WAIT_MAX;
@@ -865,7 +884,7 @@ impl<S: Source> PlayCore<S> {
         }
         let cur = self.cur.get(&id).is_some_and(|s| s.key == w.key);
         let next = self.next.get(&id).is_some_and(|s| s.key == w.key);
-        let opening = self.opening.get(&id).is_some_and(|(k, _, _)| *k == w.key);
+        let opening = self.opening.get(&id).is_some_and(|(k, ..)| *k == w.key);
         if next || opening {
             return None;
         }
@@ -885,12 +904,11 @@ impl<S: Source> PlayCore<S> {
         self.seq += 1;
         if cur {
             let at = self.reopen.remove(&id)?;
-            self.opening.insert(id, (w.key, true, self.seq));
+            self.opening.insert(id, (w.key, true, self.seq, at));
             return Some(Open { id, key: w.key, at, gen: self.gen, seq: self.seq });
         }
         self.reopen.remove(&id);
         let replace = self.cur.contains_key(&id) && !w.prefetch;
-        self.opening.insert(id, (w.key, replace, self.seq));
         let at = match self.cur.get(&id) {
             _ if w.prefetch => w.start,
             // replacement during playback: open where the clock stands when it starts up – the old
@@ -898,6 +916,7 @@ impl<S: Source> PlayCore<S> {
             Some(s) if self.mode == Mode::Playing => (self.pos + Time::from_secs_f64(s.lead())).max(w.start),
             _ => self.pos,
         };
+        self.opening.insert(id, (w.key, replace, self.seq, at));
         Some(Open { id, key: w.key, at, gen: self.gen, seq: self.seq })
     }
 
@@ -908,7 +927,7 @@ impl<S: Source> PlayCore<S> {
         if o.gen != self.gen || !self.streaming() {
             return false;
         }
-        let Some((key, replace, _)) = self.opening.get(&o.id).copied().filter(|(k, _, q)| *k == o.key && *q == o.seq) else {
+        let Some((key, replace, ..)) = self.opening.get(&o.id).copied().filter(|(k, _, q, _)| *k == o.key && *q == o.seq) else {
             return false;
         };
         self.opening.remove(&o.id);
@@ -925,7 +944,7 @@ impl<S: Source> PlayCore<S> {
 
     /// Opening failed: retry only after [`RETRY_OPEN`]
     pub fn open_failed(&mut self, o: Open, now: f64) {
-        if self.opening.get(&o.id).is_some_and(|(k, _, q)| *k == o.key && *q == o.seq) {
+        if self.opening.get(&o.id).is_some_and(|(k, _, q, _)| *k == o.key && *q == o.seq) {
             self.opening.remove(&o.id);
             self.failed.insert(o.id, (o.key, now));
         }
@@ -953,10 +972,16 @@ impl<S: Source> PlayCore<S> {
                     self.stats.dropped += 1;
                 }
             } else if n.stalled(now) {
-                // replacement ends or stalls without a frame: discard, retry after RETRY_OPEN
-                let key = n.key;
+                // replacement ends or stalls without a frame: discard, retry after RETRY_OPEN – unless it
+                // stayed silent (no quick end) while the running stream shows nothing any more: then the
+                // picture stands already, waiting another second only lengthens the freeze
+                let (key, silent) = (n.key, !n.ended);
                 self.next.remove(&id);
-                self.failed.insert(id, (key, now));
+                self.stats.stalls += silent as u32;
+                let frozen = self.cur.get(&id).is_none_or(|c| c.ended || c.stalled(now));
+                if !(silent && frozen) {
+                    self.failed.insert(id, (key, now));
+                }
             }
         }
         let s = self.cur.get_mut(&id)?;

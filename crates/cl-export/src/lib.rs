@@ -4661,6 +4661,41 @@ mod tests {
         assert_eq!(ss(&p), 50.0);
     }
 
+    /// A color change inside a ligature („fi“ as one glyph) starts no piece of its own: that piece
+    /// would be drawn at the glyph's start, over the first letter. Changes at cluster starts stay.
+    #[test]
+    fn colored_pieces_start_only_at_glyph_clusters() {
+        let (r, b) = (Some([255, 0, 0, 255]), Some([0, 0, 255, 255]));
+        // "ofice": `fi` one cluster at byte 1
+        let starts = [(0, 0.0), (1, 10.0), (3, 20.0), (4, 30.0), (5, 40.0)];
+        let mut runs = vec![(0, None), (1, r), (2, None), (3, b)];
+        graph::runs_on_clusters(&mut runs, &starts);
+        assert_eq!(runs, [(0, None), (1, r), (3, b)]);
+        // the change inside merges with the piece before it into one
+        let mut runs = vec![(0, r), (2, None), (3, r)];
+        graph::runs_on_clusters(&mut runs, &starts);
+        assert_eq!(runs, [(0, r)]);
+        // the first piece always stays, also after leading spaces
+        let mut runs = vec![(2, r)];
+        graph::runs_on_clusters(&mut runs, &starts);
+        assert_eq!(runs, [(2, r)]);
+
+        // a bundled font that shapes „fi“ as one glyph: the `i` has no place of its own
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../cl-app/assets/fonts");
+        let lig = std::fs::read_dir(&dir).unwrap().flatten().find_map(|e| {
+            let data = std::fs::read(e.path()).ok()?;
+            let starts = cl_fonts::char_starts(&data, 0, 48.0, "fi")?;
+            (!starts.iter().any(|s| s.0 == 1)).then_some(starts)
+        });
+        if let Some(starts) = lig {
+            let mut runs = vec![(0, r), (1, None)];
+            graph::runs_on_clusters(&mut runs, &starts);
+            assert_eq!(runs, [(0, r)]);
+        } else {
+            eprintln!("no bundled font with an fi ligature");
+        }
+    }
+
     #[test]
     fn lead_skip_only_for_plain_long_clips() {
         let s = Time::from_secs_f64;

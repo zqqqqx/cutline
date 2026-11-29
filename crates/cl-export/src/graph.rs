@@ -556,6 +556,7 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
         if runs.iter().any(|r| r.1.is_some()) {
             // `drawtext` rounds the size, and its `text_w` is this width rounded up
             if let Some(starts) = cl_fonts::char_starts(&data, idx, size.round(), line) {
+                runs_on_clusters(&mut runs, &starts);
                 let line_w = starts.last().map_or(0.0, |s| s.1).ceil();
                 // the same place as `x` above (one decimal), on `drawtext`'s grid of 1/64 px: it draws in
                 // quarter pixels, so a letter just below one would jump
@@ -756,6 +757,15 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
         x: value_expr(&s, |e| e.x, "TT"),
         y: value_expr(&s, |e| e.y, "TT"),
     }))
+}
+
+/// Colored pieces of a line (byte start, color) only at glyph cluster starts (`starts` from
+/// [`cl_fonts::char_starts`]): the letters of a ligature such as „fi“ are one glyph with one place,
+/// they take the color of its first letter instead of a piece drawn over it.
+pub(crate) fn runs_on_clusters(runs: &mut Vec<(usize, Option<[u8; 4]>)>, starts: &[(usize, f32)]) {
+    let mut first = true;
+    runs.retain(|r| std::mem::take(&mut first) || starts.iter().any(|s| s.0 == r.0));
+    runs.dedup_by(|cur, prev| cur.1 == prev.1);
 }
 
 /// Part of a text line in one color (`None` = the text's color): file and left edge for `drawtext`
@@ -1420,6 +1430,8 @@ pub(crate) fn audio_part(
             let src = format!("s{g}u{u}");
             *u += 1;
             chain.push(format!("atrim=start={}:end={}", f(off), f(off + seg_len.as_secs_f64().max(0.02))));
+            // time from the clip's source start, as with an input of its own (`-ss` there)
+            chain.push(format!("asetpts=PTS-{}/TB", f(off)));
             (*next_input + j, src)
         } else {
             let i = *next_input;
@@ -1434,11 +1446,17 @@ pub(crate) fn audio_part(
             ]);
             (i, format!("{i}:{}", audio_stream(c, m)))
         };
+        // FFmpeg's time after `-ss` is kept, not the first sample's: audio that starts after the
+        // seek point (stream begins later than the file) is filled with silence there instead of
+        // being pulled forward. Only that first gap is filled (huge `min_hard_comp`, no stretching),
+        // so files that start at 0 give the same samples as before.
         chain.extend([
-            "aresample=48000".to_string(),
+            "aresample=48000:min_comp=0.001:min_hard_comp=100000:first_pts=0".to_string(),
             "aformat=sample_fmts=fltp:channel_layouts=stereo".into(),
-            if skip > 0.0 { format!("asetpts=PTS-STARTPTS+{}/TB", f(skip)) } else { "asetpts=PTS-STARTPTS".into() },
         ]);
+        if skip > 0.0 {
+            chain.push(format!("asetpts=PTS+{}/TB", f(skip)));
+        }
         // channels: e.g. microphone only left → to both ears
         let mode = c.audio.channels.unwrap_or(p.settings.channels);
         let silent = (mode == Channels::Auto)

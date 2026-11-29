@@ -332,6 +332,9 @@ enum Msg {
         res: cl_media::Result<Vec<(u32, RgbaFrame)>>,
         ms: f64,
     },
+    /// Playback starts: running single-frame and scrub window decodes of the stand are stale (their
+    /// frames would be thrown away) and only slow down the new streams in the same files
+    Play,
     /// The UI asks for the same frame on a later tick: the playhead rests (see [`EXACT_REST`])
     Rest {
         clip: ClipId,
@@ -491,6 +494,11 @@ impl InFlight {
         let ks = Arc::new(KillSwitch::default());
         self.0.insert(clip, ((s.key, s.path.clone(), s.at, ks.clone()), None));
         Some((s, ks, old))
+    }
+    /// Playback starts: every running and waiting job is stale; the switches of the running ones
+    fn clear(&mut self) -> Vec<Arc<KillSwitch>> {
+        // key 0: placeholder of a deferred job, nothing runs
+        self.0.drain().filter(|(_, ((key, ..), _))| *key != 0).map(|(_, ((.., k), _))| k).collect()
     }
     /// Frame came from memory: the clip's running job is stale, a waiting one too.
     fn cancel(&mut self, clip: ClipId) -> Option<Arc<KillSwitch>> {
@@ -1065,6 +1073,15 @@ fn frame_dispatcher(
                 inflight.rest(clip, key);
                 None
             }
+            Msg::Play => {
+                for k in inflight.clear() {
+                    k.kill();
+                    perf_discarded();
+                }
+                scrubs.values_mut().for_each(ScrubWin::kill);
+                scrubs.clear();
+                None
+            }
             Msg::ScrubEnd { clip, seq, read, n } => {
                 if let Some(wn) = scrubs.get_mut(&clip).filter(|w| w.busy.as_ref().is_some_and(|b| b.0 == seq)) {
                     if let Some((_, first, ..)) = wn.busy.take() {
@@ -1084,6 +1101,9 @@ fn frame_dispatcher(
                 anims.put(key, frames);
                 None
             }
+            // a killed decode: its job left `inflight` when it was killed – a job of the same key started
+            // since (asked again after `Msg::Play`) must not be finished by it
+            Msg::Done { res: Err(cl_media::MediaError::Cancelled), .. } => None,
             Msg::Done { clip, key, res, ms, proxy } => {
                 crate::proxy::note_activity();
                 let next = inflight.finish(clip, key);
@@ -1437,6 +1457,11 @@ impl Decoder {
                 let _ = self.tx_bg.send((g, job));
             }
         }
+    }
+
+    /// Playback starts: end the single-frame and scrub window decodes of the stand (see `Msg::Play`)
+    pub fn play(&self) {
+        let _ = self.tx.send(Msg::Play);
     }
 
     /// Stopped: the UI asks for the same single frame again on a later tick (the playhead rests on it)
@@ -1855,6 +1880,28 @@ mod tests {
             _ => panic!("not a frame"),
         }
         assert!(d.rx.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+    }
+
+    /// Audit 0.22.0: a click decodes the exact frame of a 4K original, Space follows – that decode ran to
+    /// its end beside the new stream in the same file. `play` kills it: the same job asked again later
+    /// starts a new decode instead of counting as "already running".
+    #[test]
+    fn play_kills_the_running_single_frame_decode() {
+        let (d, calls) = gated_decoder(std::time::Duration::MAX);
+        let clip = ClipId::new();
+        let job = |key, at: f64| Job::Frame { clip, key, path: "a.mp4".into(), at: Time::from_secs_f64(at), w: 4, h: 2, graph: None, window: None, scrub: None };
+        let call = || calls.recv_timeout(std::time::Duration::from_secs(10)).expect("decode started");
+        d.send(job(1, 1.0));
+        let (_, _go1) = call();
+        d.play();
+        d.send(job(1, 1.0));
+        let (ms, go) = call();
+        assert_eq!(ms, 1000, "killed by play, started anew");
+        go.send(()).unwrap();
+        match d.rx.recv_timeout(std::time::Duration::from_secs(10)).expect("frame") {
+            Done::Frame { key, exact, .. } => assert_eq!((key, exact), (1, true)),
+            _ => panic!("not a frame"),
+        }
     }
 
     /// Dragging a slider during Play: many jobs of the same layer pile up – only the newest

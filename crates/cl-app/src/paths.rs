@@ -177,6 +177,23 @@ pub fn may_write(target: &Path, locked_out: Option<&Path>, me: u32) -> bool {
     locked_out != Some(target) && !lock_held_by_other(&lock_path(target), me)
 }
 
+/// Shown when a project file is not touched because another window holds its lock.
+pub const OPEN_ELSEWHERE: &str = "This project is already open in another Cutline window";
+
+/// Another Cutline window as the tests see it: a running child process holds the lock of `project`.
+#[cfg(test)]
+pub fn other_window_lock(project: &Path) -> std::process::Child {
+    let c = if cfg!(windows) {
+        std::process::Command::new("cmd").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn()
+    } else {
+        std::process::Command::new("sleep").arg("60").spawn()
+    }
+    .unwrap();
+    std::fs::write(lock_path(project), c.id().to_string()).unwrap();
+    assert!(lock_held_by_other(&lock_path(project), std::process::id()));
+    c
+}
+
 /// Does the lock file belong to another Cutline window that is still running? Leftover
 /// locks (crash, hard kill) and locks older than 12 h do not count.
 pub fn lock_held_by_other(lock: &Path, me: u32) -> bool {
@@ -428,6 +445,11 @@ pub fn move_projects(old: &Path, new: &Path) -> (Vec<(PathBuf, PathBuf)>, Vec<St
         }
     }
     for p in entries.iter().filter(|p| p.extension().is_some_and(|x| x == "cutline")) {
+        // the other window would keep writing into the old folder
+        if lock_held_by_other(&lock_path(p), std::process::id()) {
+            errs.push(format!("{}: {}", p.display(), crate::tr(OPEN_ELSEWHERE)));
+            continue;
+        }
         let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         let mut to = new.join(format!("{stem}.cutline"));
         let mut k = 2;
@@ -536,6 +558,22 @@ fn moves_projects_and_media_folders() {
     let text = std::fs::read_to_string(new.join("Old.cutline")).unwrap();
     assert_eq!(cl_core::Project::file_version(&text), Some(cl_core::PROJECT_SCHEMA_VERSION));
     assert_eq!(cl_core::Project::from_json(&text).unwrap().media[0].path, new.join("New-media").join("y.mp3"));
+}
+
+/// Bug: the folder move took a project another window had open; that window kept saving into
+/// the old folder, which the start page no longer shows.
+#[test]
+fn folder_move_leaves_a_project_open_elsewhere() {
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let f = a.path().join("Film.cutline");
+    std::fs::write(&f, cl_core::Project::new("Film").to_json()).unwrap();
+    let mut other = other_window_lock(&f);
+    let (moved, errs) = move_projects(a.path(), b.path());
+    let _ = other.kill();
+    let _ = other.wait();
+    assert!(moved.is_empty() && errs.len() == 1, "{errs:?}");
+    assert!(f.is_file() && !b.path().join("Film.cutline").exists());
 }
 
 /// Bundled fonts (OFL/Apache, see `assets/fonts/FONTS.md`) for the text templates

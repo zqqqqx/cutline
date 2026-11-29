@@ -1,5 +1,6 @@
 //! Preview audio deep in a long clip jumps close to the window (`lead_skip`): the samples must be
-//! the ones at that time, from an exact source (WAV) and from one with decoder delay (AAC).
+//! the ones at that time, from an exact source (WAV), from one with decoder delay (AAC) and from a
+//! file whose audio starts after its picture.
 
 use std::io::Read;
 
@@ -46,4 +47,108 @@ fn window_deep_in_a_clip_plays_the_samples_of_that_time() {
             / x.len() as f64;
         assert!(err.sqrt() < limit, "{name}: rms error {} (a tone of 0.25 at the wrong place gives ~0.25)", err.sqrt());
     }
+}
+
+/// The rising tone of the late-start file at timeline time `t` (its audio begins at 0.5 s)
+fn late_tone(t: f64) -> f64 {
+    let a = t - 0.5;
+    if a < 0.0 { 0.0 } else { 0.25 * (2.0 * std::f64::consts::PI * 20.0 * a * a).sin() }
+}
+
+/// Video file whose audio stream starts 0.5 s after the picture (as in some camera and screen
+/// recordings): the tone's first sample belongs at 0.5 s of the file.
+fn late_start_file(dir: &std::path::Path) -> MediaRef {
+    let src = dir.join("late.mkv");
+    let expr = "0.25*sin(2*PI*20*t*t)";
+    let ok = cl_media::ffmpeg_command()
+        .unwrap()
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=s=160x90:r=30:d=20", "-itsoffset", "0.5", "-f", "lavfi", "-i"])
+        .arg(format!("aevalsrc={expr}|{expr}:s=48000:d=19.5"))
+        .args(["-c:v", "mpeg4", "-c:a", "pcm_s16le"])
+        .arg(&src)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    cl_media::probe(&src).unwrap()
+}
+
+/// Left channel of a preview window
+fn window(p: &Project, from: f64, to: f64) -> Vec<f32> {
+    let (mut child, _wd) = cl_export::spawn_audio_window(p, Time::from_secs_f64(from), Time::from_secs_f64(to), 48000).unwrap();
+    let mut raw = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut raw).unwrap();
+    assert!(child.wait().unwrap().success());
+    raw.chunks_exact(8).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+/// RMS distance of `x` (starting at timeline time `from`) to the late-start tone
+fn late_error(x: &[f32], from: f64) -> f64 {
+    let err: f64 = x.iter().enumerate().map(|(n, &v)| (v as f64 - late_tone(from + n as f64 / 48000.0)).powi(2)).sum();
+    (err / x.len().max(1) as f64).sqrt()
+}
+
+/// Audio that starts after the picture: a window at the clip start (read from the clip start), one
+/// deep in the clip (read from close before it) and the export put the tone at the same, real time.
+/// The window at the clip start used to pull the tone 0.5 s forward, so a playback from there
+/// repeated half a second at the next window seam.
+#[test]
+fn late_starting_audio_sits_at_its_time_in_every_window_and_the_export() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let m = late_start_file(dir.path());
+    let mut p = Project::new("t");
+    p.settings.width = 160;
+    p.settings.height = 90;
+    let mut t = Track::new(TrackKind::Video);
+    t.clips.push(Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Video }, Time::ZERO, Time(20_000_000)));
+    p.timeline.tracks.push(t);
+    p.media.push(m);
+    for (from, what) in [(0.0, "clip start, silence before the tone"), (0.75, "clip start"), (10.25, "deep in the clip")] {
+        let x = window(&p, from, from + 1.0);
+        assert_eq!(x.len(), 48000, "{what}");
+        let e = late_error(&x, from);
+        assert!(e < 0.002, "{what}: rms error {e}");
+    }
+    // the export: same place
+    let out = dir.path().join("out.wav");
+    let s = cl_export::ExportSettings { format: cl_export::Format::Wav, loudness: None, ..cl_export::ExportSettings::from_project(&p) };
+    let job = cl_export::build(&p, &s, &|_: Option<&str>| None, &out).unwrap();
+    cl_export::run(&job, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), |_| {}).unwrap();
+    let o = cl_media::ffmpeg_command().unwrap().args(["-v", "error", "-i"]).arg(&out).args(["-f", "f32le", "-ar", "48000", "-ac", "2", "-"]).output().unwrap();
+    let x: Vec<f32> = o.stdout.chunks_exact(8).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    for from in [0.0, 0.75, 10.25] {
+        let a = (from * 48000.0) as usize;
+        let e = late_error(&x[a..a + 48000], from);
+        assert!(e < 0.002, "export at {from} s: rms error {e}");
+    }
+}
+
+/// Very many clips of one file share one input (`shared`): a clip whose range begins before the
+/// file's audio does keeps the tone at its real time too.
+#[test]
+fn late_starting_audio_in_shared_inputs() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let m = late_start_file(dir.path());
+    let mut p = Project::new("t");
+    let mut t = Track::new(TrackKind::Video);
+    // 45 clips of 0.15 s one after the other, each showing its own part of the file: more inputs
+    // than one FFmpeg call takes, so they share one; the fourth spans the audio start (0.45–0.6 s)
+    let len = Time(150_000);
+    for k in 0..45 {
+        let mut c = Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Video }, Time(len.0 * k), len);
+        c.source_in = Time(len.0 * k);
+        t.clips.push(c);
+    }
+    p.timeline.tracks.push(t);
+    p.media.push(m);
+    let x = window(&p, 0.0, 6.75);
+    assert_eq!(x.len(), 6 * 48000 + 36000);
+    let e = late_error(&x, 0.0);
+    assert!(e < 0.002, "rms error {e}");
 }
