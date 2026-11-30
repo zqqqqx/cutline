@@ -529,6 +529,7 @@ pub fn encoder_name(e: Encoder) -> &'static str {
         Encoder::Qsv => "Intel Quick Sync (fast)",
         Encoder::Amf => "AMD AMF (fast)",
         Encoder::Mf => "Windows (Media Foundation)",
+        Encoder::VideoToolbox => "Apple VideoToolbox (fast)",
     }
 }
 

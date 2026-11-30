@@ -100,7 +100,8 @@ pub fn audio_chain_tagged(a: &AudioFx, tag: &str) -> Vec<String> {
     }
     if let Some(id) = &a.voice {
         if let Some(ch) = VOICES.iter().find(|x| x.0 == id).map(|x| x.2) {
-            v.push(scale_preset(ch, a.voice_amount));
+            let ch = scale_preset(ch, a.voice_amount);
+            v.push(if rubberband_available() { ch } else { without_rubberband(&ch) });
         }
     }
     // last sound shaping before loudness: the room colours the finished voice; fades and clip volume
@@ -128,6 +129,40 @@ fn mix(k: f32) -> String {
 /// Number without trailing zeros (90, 2.5, 0.015).
 fn num(x: f32) -> String {
     format!("{x:.3}").trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Does the FFmpeg used bring the `rubberband` filter (pitch shift)? Checked once per program run;
+/// the macOS builds have none.
+pub fn rubberband_available() -> bool {
+    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HAS.get_or_init(|| {
+        cl_media::ffmpeg_command()
+            .ok()
+            .and_then(|mut c| {
+                c.args(["-hide_banner", "-filters"])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .ok()
+            })
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.split_whitespace().nth(1) == Some("rubberband")))
+    })
+}
+
+/// Chain with every `rubberband=pitch=P` replaced by standard filters: play at P times the rate
+/// (pitch and speed × P), back to 48 kHz, then `atempo` restores the length. Formants are not kept.
+fn without_rubberband(chain: &str) -> String {
+    let filters: Vec<String> = chain
+        .split(',')
+        .map(|filter| match filter.strip_prefix("rubberband=pitch=") {
+            Some(rest) => {
+                let p = rest.split(':').next().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.0).clamp(0.5, 2.0);
+                format!("aresample=48000,asetrate={},aresample=48000,atempo={}", (48000.0 * p).round() as u32, num(1.0 / p))
+            }
+            None => filter.to_string(),
+        })
+        .collect();
+    filters.join(",")
 }
 
 /// Can a voice/audio filter preset be weakened? The robot voice (FFT resynthesis) has no
@@ -388,7 +423,9 @@ mod tests {
 
     #[test]
     fn chains_with_default_new_values_are_unchanged() {
-        let want: Vec<&str> = include_str!("../tests/data/audio_chains_0.15.4.txt").lines().collect();
+        // without rubberband (macOS builds) the pinned chains get the same pitch from standard filters
+        let fix = |w: &str| if rubberband_available() { w.to_string() } else { without_rubberband(w) };
+        let want: Vec<String> = include_str!("../tests/data/audio_chains_0.15.4.txt").lines().map(fix).collect();
         let got: Vec<String> = pinned_settings().iter().map(|a| audio_chain(a).join(",")).collect();
         assert_eq!(got.len(), want.len());
         for (g, w) in got.iter().zip(&want) {
@@ -560,6 +597,33 @@ mod tests {
             assert!(w.iter().all(|x| *x < 0.99), "no clipping: {w:?}");
         }
     }
+    /// FFmpeg without `rubberband` (macOS builds): the pitch voices use standard filters, keep their
+    /// length and stay audible; the chain only uses rubberband where it exists.
+    #[test]
+    fn pitch_voices_work_without_rubberband() {
+        assert_eq!(
+            without_rubberband("rubberband=pitch=0.6,aecho=0.8:0.6:40:0.4"),
+            "aresample=48000,asetrate=28800,aresample=48000,atempo=1.667,aecho=0.8:0.6:40:0.4"
+        );
+        assert_eq!(without_rubberband("rubberband=pitch=1.7:formant=preserved"), "aresample=48000,asetrate=81600,aresample=48000,atempo=0.588");
+        assert_eq!(without_rubberband("vibrato=f=6:d=0.5"), "vibrato=f=6:d=0.5");
+        if !cl_media::test_tools() {
+            return;
+        }
+        let chipmunk = audio_chain(&AudioFx { voice: Some("chipmunk".into()), ..Default::default() }).join(",");
+        assert_eq!(chipmunk.contains("rubberband"), rubberband_available(), "{chipmunk}");
+        let src = "aevalsrc='0.3*sin(2*PI*220*t)':d=2:s=44100:c=stereo";
+        for (id, _, ch) in VOICES.iter().filter(|v| v.2.contains("rubberband")) {
+            for k in [1.0, 0.5] {
+                let c = without_rubberband(&scale_preset(ch, k));
+                let w = render(src, &[c.clone()]);
+                // 2 s at 20 peaks/s; echoes may add a little tail
+                assert!((40..=42).contains(&w.len()), "{id} {k}: length {} ({c})", w.len());
+                assert!(w[5..35].iter().all(|p| *p > 0.05), "{id} {k}: silent ({c}) {w:?}");
+            }
+        }
+    }
+
     /// Every strength below 100 % changes the chain and runs; the robot voice has no strength.
     #[test]
     fn strengths_change_the_chain_and_run() {

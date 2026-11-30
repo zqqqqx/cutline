@@ -173,6 +173,7 @@ Software (best quality)	Software (beste Qualität)
 NVIDIA NVENC (fast)	NVIDIA NVENC (schnell)
 Intel Quick Sync (fast)	Intel Quick Sync (schnell)
 AMD AMF (fast)	AMD AMF (schnell)
+Apple VideoToolbox (fast)	Apple VideoToolbox (schnell)
 Export audio (AAC 256 kbit/s, Opus for WebM)	Ton exportieren (AAC 256 kbit/s, bei WebM Opus)
 Also save texts as a subtitle file (SRT)	Texte zusätzlich als Untertiteldatei (SRT) speichern
 # Inspektor

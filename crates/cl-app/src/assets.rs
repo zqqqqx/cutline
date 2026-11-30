@@ -1870,8 +1870,7 @@ impl App {
             return Some(t.id());
         }
         if self.fx_thumbs_requested.insert(key.to_string()) {
-            let cache = crate::paths::data_dir()
-                .join("cache")
+            let cache = crate::paths::cache_dir()
                 .join("fx")
                 .join(format!("v3_{}.rgba", key.replace([':', '/', '\\'], "_")));
             let (graph, shader) = job();

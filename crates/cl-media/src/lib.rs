@@ -1441,7 +1441,8 @@ mod tests {
     }
 
     /// Graphs over 32,767 characters (long censor paths) go through a file instead of
-    /// blowing up the command line – single frame and stream.
+    /// blowing up the command line – single frame and stream. Long, not deep (like censor
+    /// paths): a chain of thousands of filters overflows FFmpeg's 512 KB filter thread stack on macOS.
     #[test]
     fn long_graph_goes_through_a_file() {
         if !test_tools() {
@@ -1449,7 +1450,8 @@ mod tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let src = make_clip(dir.path());
-        let g = format!("[0:v]{}scale=32:18,format=rgba[out]", "null,".repeat(8000));
+        let label = "l".repeat(20_000);
+        let g = format!("[0:v]null[{label}];[{label}]scale=32:18,format=rgba[out]");
         assert!(g.len() > 40_000);
         assert!(decode_frame_fx(&src, Time::ZERO, 32, 18, Some(&g)).is_ok());
         let s = FrameStream::open_fx(&src, Time::ZERO, 32, 18, Rational::new(30, 1), Some(&g)).unwrap();

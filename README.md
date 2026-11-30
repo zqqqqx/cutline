@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/zqqqqx/cutline/releases/latest"><img src="https://img.shields.io/github/v/release/zqqqqx/cutline?label=download&color=F4F4F6&labelColor=17171A" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-F4F4F6?labelColor=17171A" alt="Windows and Linux">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS%20preview-F4F4F6?labelColor=17171A" alt="Windows, Linux and macOS (preview)">
   <img src="https://img.shields.io/badge/price-free-F4F4F6?labelColor=17171A" alt="Free">
   <img src="https://img.shields.io/badge/license-MPL--2.0-F4F4F6?labelColor=17171A" alt="MPL-2.0">
 </p>
@@ -17,6 +17,7 @@
 <p align="center">
   <a href="https://github.com/zqqqqx/cutline/releases/latest/download/cutline-windows-x64-setup.exe"><b>Download for Windows</b></a> ·
   <a href="https://github.com/zqqqqx/cutline/releases/latest/download/cutline-linux-x64.zip"><b>Download for Linux</b></a> ·
+  <a href="https://github.com/zqqqqx/cutline/releases/latest/download/Cutline-macos-arm64-app.zip"><b>macOS (preview)</b></a> ·
   <a href="https://github.com/zqqqqx/cutline/wiki"><b>Guide</b></a> ·
   <a href="CHANGELOG.md">What's new</a> ·
   <a href="docs/ROADMAP.md">Roadmap</a>
@@ -135,6 +136,7 @@ Integrations ship with Cutline but stay **off** until you turn them on. Keys and
 | | |
 |---|---|
 | **Windows** | 64-bit Windows. FFmpeg and everything else is included. |
+| **macOS (preview)** | macOS 11 or newer on Apple Silicon (M1 and later). Unzip, move `Cutline.app` to Applications and start it. The app is not signed: on the first start macOS blocks it; open **System Settings → Privacy & Security** and click **Open Anyway**. Not yet tested on a real Mac. FFmpeg is included. |
 | **Linux** | x86-64. FFmpeg is included in the `ffmpeg/` folder. If you remove that folder, Cutline uses the FFmpeg on your system instead, which must be 7 or newer. The included FFmpeg has no Whisper filter, so captions use Parakeet; the Whisper fallback needs a system FFmpeg 8 built with it; the FFmpeg of Debian 13 works, Ubuntu 24.04 and older are too old, and Cutline says so at startup. |
 | **Graphics** | A graphics card helps with the preview, shader transitions and export, but is not required. |
 | **AI models** | Not bundled. Download the ones you need under **Settings → Models (local AI)**. |

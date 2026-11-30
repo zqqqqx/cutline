@@ -537,8 +537,7 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
     let top = lhf / 2.0 - block / 2.0;
     let mut files = Vec::new();
     for (i, line) in lines.iter().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
-        let file = format!("text_{n}_{i}.txt");
-        std::fs::write(ctx.workdir.join(&file), line.as_bytes())?;
+        let baseline = top + i as f32 * pitch + (pitch - asc - desc) / 2.0 + asc;
         let mut x = match st.align {
             a if a < 0 => format!("{:.1}", (lwf - tw) / 2.0),
             a if a > 0 => format!("{:.1}-text_w", (lwf + tw) / 2.0),
@@ -552,6 +551,13 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
                 runs.push((at, col));
             }
         }
+        // a line wholly outside the (capped) layer draws nothing: no filter for it. Thousands of
+        // chained drawtext filters overflow FFmpeg's filter thread stack (512 KB on macOS).
+        if baseline + desc + pad < 0.0 || baseline - asc - pad > lhf {
+            continue;
+        }
+        let file = format!("text_{n}_{i}.txt");
+        std::fs::write(ctx.workdir.join(&file), line.as_bytes())?;
         let mut pieces: Vec<Piece> = Vec::new();
         if runs.iter().any(|r| r.1.is_some()) {
             // `drawtext` rounds the size, and its `text_w` is this width rounded up
@@ -577,7 +583,6 @@ fn text_sprite(ctx: &mut Ctx, c: &Clip, st: &TextStyle) -> Result<Option<Sprite>
                 }
             }
         }
-        let baseline = top + i as f32 * pitch + (pitch - asc - desc) / 2.0 + asc;
         files.push((file, x, format!("{baseline:.1}"), pieces));
     }
     let core = |dx: f32, col: [u8; 4], file: &str, x: &str, y: &str| {

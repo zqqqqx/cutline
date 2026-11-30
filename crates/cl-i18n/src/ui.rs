@@ -111,11 +111,40 @@ fn is_icon(c: char) -> bool {
 /// Translates a visible UI text into the selected language.
 pub fn tr(s: impl AsRef<str>) -> String {
     let s = s.as_ref();
-    match ui_lang() {
+    let out = match ui_lang() {
         Lang::En => plain(s),
         Lang::De => translate(s),
         Lang::Pseudo => crate::pseudo(&plain(s)),
+    };
+    if cfg!(target_os = "macos") {
+        mac_key_names(&out)
+    } else {
+        out
     }
+}
+
+/// Shortcuts as a Mac shows them: the command modifier (stored and written as „Ctrl“) is Cmd there,
+/// Alt is Option. Only names directly before a „+“ at the start of a word.
+pub fn mac_key_names(s: &str) -> String {
+    if !s.contains('+') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut rest = s;
+    'next: while let Some(c) = rest.chars().next() {
+        if out.chars().next_back().is_none_or(|p| !p.is_alphanumeric()) {
+            for (from, to) in [("Ctrl+", "Cmd+"), ("Strg+", "Cmd+"), ("Alt+", "Option+")] {
+                if let Some(r) = rest.strip_prefix(from) {
+                    out.push_str(to);
+                    rest = r;
+                    continue 'next;
+                }
+            }
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// A text in a given language, whatever the UI language is (search finds commands by both names)
@@ -420,6 +449,25 @@ mod tests {
                 }
             }
             check(&s);
+        }
+    }
+
+    #[test]
+    fn mac_shortcuts_say_cmd_and_option() {
+        for (s, want) in [
+            ("Ctrl+Shift+Z", "Cmd+Shift+Z"),
+            ("Strg+Umschalt+Z", "Cmd+Umschalt+Z"),
+            ("Alt+X", "Option+X"),
+            ("Ctrl+Alt+V", "Cmd+Option+V"),
+            ("Ctrl++", "Cmd++"),
+            ("Split  (Ctrl+K)", "Split  (Cmd+K)"),
+            ("Also: Ctrl+C / X / V copy · Alt+Shift+Z fits", "Also: Cmd+C / X / V copy · Option+Shift+Z fits"),
+            ("Shift+click", "Shift+click"),
+            ("Salt+Pepper", "Salt+Pepper"),
+            ("Ctrl", "Ctrl"),
+            ("", ""),
+        ] {
+            assert_eq!(mac_key_names(s), want, "{s}");
         }
     }
 

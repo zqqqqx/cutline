@@ -94,15 +94,11 @@ jobs:
           mkdir -p ffmpeg-dl && cd ffmpeg-dl
           curl -sfL -o ffmpeg.zip "$base/ffmpeg.zip"
           curl -sfL -o ffprobe.zip "$base/ffprobe.zip"
-          shasum -a 256 ffmpeg.zip ffprobe.zip
+          printf '%s  %s\n' ef1aa60006c7b77ce170c1608c08d8e4ba1c30c5746f2ac986ded932d0ac2c3c ffmpeg.zip c39787f4af7a3932502d2d48db6f6feaaa836b48a73ef78c32cc3285df61dfaf ffprobe.zip | shasum -a 256 -c -
           unzip -q ffmpeg.zip && unzip -q ffprobe.zip
           chmod +x ffmpeg ffprobe
           echo "$PWD" >> $GITHUB_PATH
-          ./ffmpeg -version | head -2
-          ./ffmpeg -hide_banner -filters | grep -E " (drawtext|rubberband|whisper|subtitles|zscale|afir|loudnorm|gblur) " || true
-          ./ffmpeg -hide_banner -encoders | grep -E "videotoolbox|libx264|libx265|libvpx|libaom|libsvtav1|libopus|libmp3lame| aac " || true
-          otool -L ffmpeg | head -20
-          codesign -dv ffmpeg 2>&1 | head -8 || true
+          ./ffmpeg -version
       - name: Tests
         shell: bash
         env:

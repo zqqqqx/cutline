@@ -655,6 +655,9 @@ pub fn keycaps(ui: &mut egui::Ui, keys: &str) {
 fn key_symbol(k: &str) -> Option<&'static str> {
     Some(match cl_i18n::key_english(k).as_str() {
         "Shift" => icon::ARROW_FAT_UP,
+        // macOS (see `cl_i18n::mac_key_names`)
+        "Cmd" => icon::COMMAND,
+        "Option" => icon::OPTION,
         "←" => icon::ARROW_LEFT,
         "→" => icon::ARROW_RIGHT,
         "↑" => icon::ARROW_UP,

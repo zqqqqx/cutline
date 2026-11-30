@@ -1,5 +1,6 @@
 # Release: push tag `vX.Y.Z` → build packages → GitHub release with
-#   cutline-<os>-<arch>.zip + .sha256, changes.json ("What's new" for the app, both languages)
+#   cutline-<os>-<arch>.zip + .sha256, changes.json ("What's new" for the app, both languages);
+#   macOS also Cutline-macos-arm64-app.zip + .sha256 (Cutline.app for the first install)
 # The app (cl-update) finds the package via `releases/latest` and verifies the checksum.
 name: Release
 
@@ -23,8 +24,16 @@ jobs:
           - os: ubuntu-22.04
             asset: cutline-linux-x64.zip
             exe: cutline
+          # Apple Silicon only; unsigned preview
+          - os: macos-15
+            asset: cutline-macos-arm64.zip
+            exe: cutline
+            macos_target: "11.0"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      # empty (and unused) outside macOS
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -60,6 +69,20 @@ jobs:
           tar -xJf ffmpeg.tar.xz
           echo "$PWD/ffmpeg-n8.1.3-36-ge22a4510c9-linux64-gpl-8.1/bin" >> $GITHUB_PATH
           echo "FFBIN=$PWD/ffmpeg-n8.1.3-36-ge22a4510c9-linux64-gpl-8.1/bin" >> $GITHUB_ENV
+
+      - name: FFmpeg 8.1.2 (pinned, static GPL build for Apple Silicon)
+        if: runner.os == 'macOS'
+        run: |
+          base=https://ffmpeg.martin-riedl.de/download/macos/arm64/1783011502_8.1.2
+          mkdir -p ffmpeg-dl && cd ffmpeg-dl
+          curl -sfL -o ffmpeg.zip "$base/ffmpeg.zip"
+          curl -sfL -o ffprobe.zip "$base/ffprobe.zip"
+          printf '%s  %s\n' ef1aa60006c7b77ce170c1608c08d8e4ba1c30c5746f2ac986ded932d0ac2c3c ffmpeg.zip c39787f4af7a3932502d2d48db6f6feaaa836b48a73ef78c32cc3285df61dfaf ffprobe.zip | shasum -a 256 -c -
+          unzip -q ffmpeg.zip && unzip -q ffprobe.zip
+          chmod +x ffmpeg ffprobe
+          ./ffmpeg -version
+          echo "$PWD" >> $GITHUB_PATH
+          echo "FFBIN=$PWD" >> $GITHUB_ENV
 
       - name: FFmpeg for tests (Windows)
         if: runner.os == 'Windows'
@@ -103,6 +126,17 @@ jobs:
             echo "5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c  ort.zip" | sha256sum -c -
             7z x -y ort.zip > /dev/null
             cp onnxruntime-win-x64-1.31.1/lib/onnxruntime.dll pkg/
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            # the GitHub release archive onnxruntime-osx-arm64-1.31.1.tgz is not reachable; the same
+            # version's official NuGet package from Microsoft carries the osx-arm64 library
+            curl -sfIL -o /dev/null -w 'GitHub tgz: HTTP %{http_code}\n' https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-osx-arm64-1.31.1.tgz || true
+            curl -sfL -o ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.1/microsoft.ml.onnxruntime.1.31.1.nupkg
+            shasum -a 256 ort.nupkg
+            unzip -l ort.nupkg | grep -i osx || true
+            unzip -q -o ort.nupkg 'runtimes/osx-arm64/native/*' -d ort
+            # resolve a versioned file or link to the plain name the app looks for
+            cp -L ort/runtimes/osx-arm64/native/libonnxruntime.dylib pkg/libonnxruntime.dylib
+            shasum -a 256 pkg/libonnxruntime.dylib
           else
             curl -sL -o pkg/libonnxruntime.so https://github.com/zqqqqx/cutline/releases/download/ci-tools/libonnxruntime-1.31.1-linux-x64.so
             echo "a96f132e5eb5ca04e23a7d2fc1078fb95aa591e8d71d0f237702ece3a1e0f4ea  pkg/libonnxruntime.so" | sha256sum -c -
@@ -120,6 +154,36 @@ jobs:
             cp "$FFBIN/ffmpeg.exe" "$FFBIN/ffprobe.exe" "$FFBIN"/*.dll pkg/ffmpeg/
             (cd pkg && 7z a -tzip "../${{ matrix.asset }}" . > /dev/null)
             sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            mkdir -p pkg/ffmpeg
+            cp "$FFBIN/ffmpeg" "$FFBIN/ffprobe" pkg/ffmpeg/
+            chmod +x pkg/cutline pkg/ffmpeg/ffmpeg pkg/ffmpeg/ffprobe
+            # no signature for the bundle as a whole (the updater replaces files inside it), but every
+            # Mach-O file at least ad-hoc signed: Apple Silicon runs no unsigned code
+            find pkg -type f | while read -r f; do
+              if file -b "$f" | grep -q Mach-O; then
+                codesign -v "$f" 2>/dev/null || { echo "ad-hoc signing $f"; codesign -s - -f "$f"; }
+                codesign -v "$f"
+              fi
+            done
+            # 1) flat package for the in-app updater, like Linux (zip keeps the executable bits)
+            (cd pkg && zip -qry "../${{ matrix.asset }}" .)
+            shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
+            # 2) Cutline.app for the first install: the same files in Contents/MacOS
+            ver=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+            mkdir -p Cutline.app/Contents/MacOS Cutline.app/Contents/Resources
+            ditto pkg Cutline.app/Contents/MacOS
+            sed "s/@VERSION@/$ver/g" installer/macos/Info.plist > Cutline.app/Contents/Info.plist
+            plutil -lint Cutline.app/Contents/Info.plist
+            mkdir cutline.iconset
+            for s in 16 32 128 256 512; do
+              sips -z $s $s assets/logo.png --out cutline.iconset/icon_${s}x${s}.png > /dev/null
+              sips -z $((s * 2)) $((s * 2)) assets/logo.png --out cutline.iconset/icon_${s}x${s}@2x.png > /dev/null
+            done
+            iconutil -c icns cutline.iconset -o Cutline.app/Contents/Resources/cutline.icns
+            ditto -c -k --norsrc --noextattr --noacl --keepParent Cutline.app Cutline-macos-arm64-app.zip
+            shasum -a 256 Cutline-macos-arm64-app.zip > Cutline-macos-arm64-app.zip.sha256
+            cat Cutline-macos-arm64-app.zip.sha256
           else
             # static build, no libraries; cp keeps the executable bit and zip stores it
             mkdir -p pkg/ffmpeg
@@ -128,6 +192,19 @@ jobs:
             sha256sum "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
           fi
           cat "${{ matrix.asset }}.sha256"
+
+      - name: Smoke test (macOS app, headless)
+        if: runner.os == 'macOS'
+        run: |
+          d="$RUNNER_TEMP/smoke"
+          mkdir -p "$d"
+          Cutline.app/Contents/MacOS/ffmpeg/ffmpeg -v error -f lavfi -i testsrc2=s=320x180:r=30:d=1 -c:v libx264 -pix_fmt yuv420p "$d/clip.mp4"
+          init='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}'
+          call='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"import_media","arguments":{"path":"'"$d"'/clip.mp4"}}}'
+          # bare PATH as when started from Finder: ffprobe must come from the bundle
+          printf '%s\n%s\n' "$init" "$call" | env -i HOME="$d" PATH=/usr/bin:/bin Cutline.app/Contents/MacOS/cutline --mcp "$d/smoke.cutline" | tee "$d/out.txt"
+          grep -q '"media_id' "$d/out.txt"
+          ! grep -q '"isError":true' "$d/out.txt"
 
       - name: Windows installer (Inno Setup)
         if: runner.os == 'Windows'
@@ -150,6 +227,8 @@ jobs:
             ${{ matrix.asset }}.sha256
             cutline-windows-x64-setup.exe
             cutline-windows-x64-setup.exe.sha256
+            Cutline-macos-arm64-app.zip
+            Cutline-macos-arm64-app.zip.sha256
 
   release:
     needs: build

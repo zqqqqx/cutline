@@ -34,7 +34,7 @@ use crate::theme::{self, icon};
 use crate::widgets;
 
 pub fn dir() -> PathBuf {
-    paths::data_dir().join("cache").join("proxies")
+    paths::cache_dir().join("proxies")
 }
 
 /// Proxy never larger than the original
@@ -208,6 +208,7 @@ fn codec_args(enc: Encoder) -> &'static [&'static str] {
         Encoder::Amf => &["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", "26", "-qp_p", "26"],
         // bitrate by size: see `part_args`
         Encoder::Mf => &["-c:v", "h264_mf", "-pix_fmt", "nv12", "-hw_encoding", "1"],
+        Encoder::VideoToolbox => &["-c:v", "h264_videotoolbox"],
         Encoder::Software => &["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"],
     }
 }
@@ -241,7 +242,7 @@ fn part_args(src: &Path, st: f64, pt: &Parting, k: u32, height: u32, gop: u32, e
     );
     a.extend(["-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &vf].map(String::from));
     a.extend(codec_args(enc).iter().map(|s| s.to_string()));
-    if enc == Encoder::Mf {
+    if matches!(enc, Encoder::Mf | Encoder::VideoToolbox) {
         // without reliable constant quality: bitrate, 540p30 ≈ 2.5 Mbit/s (≈ 17 MB per minute)
         a.extend(["-b:v".into(), format!("{}k", (height as f64 * height as f64 * pt.fps.as_f64() / 3500.0).round() as u32)]);
     }

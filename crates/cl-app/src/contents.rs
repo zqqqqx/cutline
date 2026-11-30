@@ -244,7 +244,7 @@ fn source() -> Option<Source> {
 
 /// Temp files of the downloads (startup cleans up leftovers of ended runs)
 pub fn download_dir() -> PathBuf {
-    paths::data_dir().join("cache").join("downloads")
+    paths::cache_dir().join("downloads")
 }
 
 /// Download, check, install into `root`. The temp file disappears in any case.
@@ -806,7 +806,8 @@ These are separate programs and libraries that Cutline starts or loads; they are
 
 - **FFmpeg 8.1** (`ffmpeg/` in the Windows package), \"full shared\" build by gyan.dev, licensed under the GNU General Public License v3. Unmodified binaries from <https://github.com/GyanD/codexffmpeg/releases/tag/8.1>; source code: <https://ffmpeg.org/download.html> (release 8.1) and the build's own notes at <https://www.gyan.dev/ffmpeg/builds/>.
 - **FFmpeg 8.1.3** (`ffmpeg/` in the Linux package), static \"linux64-gpl\" build `ffmpeg-n8.1.3-36-ge22a4510c9-linux64-gpl-8.1` by BtbN, licensed under the GNU General Public License v3. Unmodified binaries from <https://github.com/BtbN/FFmpeg-Builds/releases> (a copy is kept in this repository's `ci-tools` release); source code: FFmpeg commit `e22a4510c9` on the `release/8.1` branch at <https://git.ffmpeg.org/ffmpeg.git> (also <https://github.com/FFmpeg/FFmpeg>), build scripts at <https://github.com/BtbN/FFmpeg-Builds>.
-- **ONNX Runtime 1.31.1** (`onnxruntime.dll` / `libonnxruntime.so`), MIT License, <https://github.com/microsoft/onnxruntime>.
+- **FFmpeg 8.1.2** (`ffmpeg/` in the macOS package), static build for Apple Silicon `1783011502_8.1.2` by Martin Riedl, licensed under the GNU General Public License v3. Unmodified binaries from <https://ffmpeg.martin-riedl.de/>; source code: <https://ffmpeg.org/releases/ffmpeg-8.1.2.tar.xz> (release 8.1.2), build scripts at <https://git.martin-riedl.de/ffmpeg/build-script>.
+- **ONNX Runtime 1.31.1** (`onnxruntime.dll` / `libonnxruntime.so` / `libonnxruntime.dylib`), MIT License, <https://github.com/microsoft/onnxruntime>; the macOS library comes from the official NuGet package `Microsoft.ML.OnnxRuntime` 1.31.1.
 ";
         // the file in the repo is English: English pack names and the UI texts as written in the code
         let want = catalog::credits(&packs, &|s| s.to_string()) + bundled;
@@ -818,12 +819,14 @@ These are separate programs and libraries that Cutline starts or loads; they are
         assert_eq!(have, want, "THIRD_PARTY.md outdated (see the comment on the test)");
         // the versions named above are the ones the release workflow ships
         let wf = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml")).unwrap();
-        let (win, linux, onnx) = ("8.1", "ffmpeg-n8.1.3-36-ge22a4510c9-linux64-gpl-8.1", "1.31.1");
+        let (win, linux, mac, onnx) = ("8.1", "ffmpeg-n8.1.3-36-ge22a4510c9-linux64-gpl-8.1", "1783011502_8.1.2", "1.31.1");
         for (doc, ci) in [
             (format!("**FFmpeg {win}**"), format!("ffmpeg-{win}-full_build-shared.zip")),
             (format!("`{linux}`"), format!("{linux}.tar.xz")),
             (format!("**ONNX Runtime {onnx}**"), format!("onnxruntime-win-x64-{onnx}.zip")),
             (format!("**ONNX Runtime {onnx}**"), format!("libonnxruntime-{onnx}-linux-x64.so")),
+            (format!("`{mac}`"), format!("macos/arm64/{mac}")),
+            (format!("**ONNX Runtime {onnx}**"), format!("microsoft.ml.onnxruntime.{onnx}.nupkg")),
         ] {
             assert!(bundled.contains(&doc), "{doc} missing in the bundled programs");
             assert!(wf.contains(&ci), "release.yml no longer ships {ci}: update the bundled programs and THIRD_PARTY.md");

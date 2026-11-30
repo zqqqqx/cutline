@@ -222,7 +222,7 @@ impl AppSettings {
             let days = s.cache_days;
             std::thread::spawn(move || {
                 let age = std::time::Duration::from_secs(days as u64 * 86_400);
-                paths::remove_older(&paths::data_dir().join("cache"), age, paths::CACHE_KEEP);
+                paths::remove_older(&paths::cache_dir(), age, paths::CACHE_KEEP);
                 paths::remove_older(&paths::data_dir().join("thumbs"), age, &[]);
             });
         }
@@ -991,7 +991,7 @@ impl App {
                 theme::section(ui, "Cache");
                 // recount the size at most every 2 s
                 if self.cache_size.is_none_or(|(t, _)| t.elapsed().as_secs_f32() > 2.0) {
-                    let n = paths::dir_size(&paths::data_dir().join("cache"))
+                    let n = paths::dir_size(&paths::cache_dir())
                         + paths::dir_size(&paths::data_dir().join("thumbs"));
                     self.cache_size = Some((std::time::Instant::now(), n));
                 }
@@ -1004,7 +1004,7 @@ impl App {
                         .clicked()
                     {
                         // masks and SVG images of older projects are in the cache too: leave them
-                        paths::clear_dir(&paths::data_dir().join("cache"), paths::CACHE_KEEP);
+                        paths::clear_dir(&paths::cache_dir(), paths::CACHE_KEEP);
                         paths::clear_dir(&paths::data_dir().join("thumbs"), &[]);
                         self.fx_thumbs.clear();
                         self.fx_thumbs_requested.clear();

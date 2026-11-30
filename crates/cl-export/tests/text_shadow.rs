@@ -188,3 +188,19 @@ fn shadow_compensation_changes_only_the_shadow_alpha() {
     let far = Shadow { dx: 20.0, ..Default::default() };
     assert!(graph(&TextStyle { background: Some([0, 0, 0, 255]), shadow_style: Some(far), ..base.clone() }).contains("shadowcolor=0x000000@0.775"));
 }
+
+/// Lines wholly outside the text layer (capped at 8192 px) get no drawtext: a very long text stays a
+/// short filter chain (thousands of chained drawtext filters crash FFmpeg on macOS's 512 KB thread stack).
+#[test]
+fn lines_outside_the_layer_get_no_drawtext() {
+    let st = TextStyle { text: "x\n".repeat(1000), size: 44.0, auto_wrap: false, ..Default::default() };
+    let g = graph(&st);
+    let n = g.matches("drawtext=").count();
+    // 8192 px / 55 px pitch: about 150 lines fit
+    assert!((140..=160).contains(&n), "{n}");
+    // every drawn baseline lies on the layer
+    for y in g.split(":y=").skip(1) {
+        let y: f32 = y[..y.find(':').unwrap()].parse().unwrap();
+        assert!((-60.0..8260.0).contains(&y), "{y}");
+    }
+}

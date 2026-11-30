@@ -611,7 +611,8 @@ pub fn install_bundled_fonts() {
     }
 }
 
-/// User data folder: %APPDATA%\Cutline or ~/.local/share/cutline
+/// User data folder: %APPDATA%\Cutline, ~/Library/Application Support/Cutline (macOS) or
+/// ~/.local/share/cutline
 pub fn data_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("CUTLINE_HOME") {
         return PathBuf::from(d);
@@ -620,20 +621,69 @@ pub fn data_dir() -> PathBuf {
     #[cfg(test)]
     return std::env::temp_dir().join(format!("cutline-test-{}", std::process::id()));
     #[allow(unreachable_code)]
-    if cfg!(windows) {
-        if let Some(a) = std::env::var_os("APPDATA") {
-            return PathBuf::from(a).join("Cutline");
-        }
-    }
-    if let Some(h) = std::env::var_os("HOME") {
-        return PathBuf::from(h).join(".local/share/cutline");
-    }
-    PathBuf::from(".cutline")
+    os_dir(std::env::consts::OS, "data", &|v| std::env::var_os(v))
 }
 
-/// Log files (`applog`)
+/// Cache („Clear cache“ empties it): `cache` in the data folder, ~/Library/Caches/Cutline on macOS
+pub fn cache_dir() -> PathBuf {
+    below_data("cache")
+}
+
+/// Log files (`applog`): `logs` in the data folder, ~/Library/Logs/Cutline on macOS
 pub fn logs_dir() -> PathBuf {
-    data_dir().join("logs")
+    below_data("logs")
+}
+
+fn below_data(kind: &str) -> PathBuf {
+    if cfg!(test) || std::env::var_os("CUTLINE_HOME").is_some() {
+        return data_dir().join(kind);
+    }
+    os_dir(std::env::consts::OS, kind, &|v| std::env::var_os(v))
+}
+
+/// Folder `kind` ("data", "cache" or "logs") of the system `os` (`std::env::consts::OS`) from the
+/// environment variables `var`
+fn os_dir(os: &str, kind: &str, var: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    let home = var("HOME").map(PathBuf::from);
+    if let ("macos", Some(h)) = (os, &home) {
+        let lib = match kind {
+            "data" => "Application Support",
+            "cache" => "Caches",
+            _ => "Logs",
+        };
+        return h.join("Library").join(lib).join("Cutline");
+    }
+    let data = var("APPDATA")
+        .filter(|_| os == "windows")
+        .map(|a| PathBuf::from(a).join("Cutline"))
+        .or_else(|| home.map(|h| h.join(".local/share/cutline")))
+        .unwrap_or_else(|| PathBuf::from(".cutline"));
+    if kind == "data" {
+        data
+    } else {
+        data.join(kind)
+    }
+}
+
+#[test]
+fn system_folders_per_os() {
+    let env = |v: &str| match v {
+        "HOME" => Some("/Users/u".into()),
+        "APPDATA" => Some(r"C:\Users\u\AppData\Roaming".into()),
+        _ => None,
+    };
+    let mac = Path::new("/Users/u/Library");
+    assert_eq!(os_dir("macos", "data", &env), mac.join("Application Support").join("Cutline"));
+    assert_eq!(os_dir("macos", "cache", &env), mac.join("Caches").join("Cutline"));
+    assert_eq!(os_dir("macos", "logs", &env), mac.join("Logs").join("Cutline"));
+    let win = Path::new(r"C:\Users\u\AppData\Roaming").join("Cutline");
+    assert_eq!(os_dir("windows", "data", &env), win);
+    assert_eq!(os_dir("windows", "cache", &env), win.join("cache"));
+    assert_eq!(os_dir("windows", "logs", &env), win.join("logs"));
+    let linux = Path::new("/Users/u").join(".local/share/cutline");
+    assert_eq!(os_dir("linux", "data", &env), linux);
+    assert_eq!(os_dir("linux", "cache", &env), linux.join("cache"));
+    assert_eq!(os_dir("macos", "data", &|_| None), Path::new(".cutline"));
 }
 
 pub fn font_dir() -> PathBuf {

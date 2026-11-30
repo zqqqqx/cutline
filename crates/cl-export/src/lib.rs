@@ -170,11 +170,13 @@ pub enum Encoder {
     Amf,
     /// Windows (Media Foundation): `h264_mf`/`hevc_mf`, hardware only
     Mf,
+    /// macOS: `h264_videotoolbox`/`hevc_videotoolbox`
+    VideoToolbox,
 }
 
 impl Encoder {
     /// Order of the automatic choice
-    pub const AUTO: [Encoder; 5] = [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::Mf, Encoder::Software];
+    pub const AUTO: [Encoder; 6] = [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::Mf, Encoder::VideoToolbox, Encoder::Software];
 
     /// Id in the settings („Hardware encoding“)
     pub fn id(self) -> &'static str {
@@ -184,13 +186,14 @@ impl Encoder {
             Encoder::Qsv => "qsv",
             Encoder::Amf => "amf",
             Encoder::Mf => "mf",
+            Encoder::VideoToolbox => "videotoolbox",
         }
     }
 }
 
 /// Encoders in the order of attempts: the chosen one (`pref` = [`Encoder::id`]) and then
 /// software; otherwise, or if the chosen one is missing here (other computer, driver gone), automatically
-/// NVENC → QSV → AMF → Media Foundation → software, as far as `found`. Software is always last.
+/// NVENC → QSV → AMF → Media Foundation → VideoToolbox → software, as far as `found`. Software is always last.
 pub fn encoder_chain(found: &[Encoder], pref: &str) -> Vec<Encoder> {
     let have = |e: &Encoder| *e == Encoder::Software || found.contains(e);
     match Encoder::AUTO.into_iter().find(|e| have(e) && e.id() == pref) {
@@ -734,7 +737,7 @@ fn color_args(s: &ExportSettings) -> Vec<String> {
         Codec::Hevc => "hevc_metadata",
         _ => return a,
     };
-    if matches!(s.encoder, Encoder::Qsv | Encoder::Amf | Encoder::Mf) {
+    if matches!(s.encoder, Encoder::Qsv | Encoder::Amf | Encoder::Mf | Encoder::VideoToolbox) {
         a.extend(["-bsf:v".into(), format!("{bsf}=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1")]);
     }
     a
@@ -793,11 +796,12 @@ fn scratch_bytes(s: &ExportSettings, dur: f64) -> u64 {
 /// Hardware encoders whose sections are not verified when joining with `-c:v copy`
 /// (QSV, AMF, AV1 via NVENC: not startable on the test machine): sections then lossless
 /// (FFV1) and encoded once over the whole with the chosen encoder, as with GIF.
-/// Media Foundation is verified (test `sections_hardware_encoders_concat`, NVIDIA MFT).
+/// Media Foundation is verified (test `sections_hardware_encoders_concat`, NVIDIA MFT); VideoToolbox
+/// is not (no Mac).
 fn copy_unproven(s: &ExportSettings) -> bool {
     matches!(
         (video_codec(s), s.encoder),
-        (Codec::H264 | Codec::Hevc, Encoder::Qsv | Encoder::Amf) | (Codec::Av1, Encoder::Nvenc)
+        (Codec::H264 | Codec::Hevc, Encoder::Qsv | Encoder::Amf | Encoder::VideoToolbox) | (Codec::Av1, Encoder::Nvenc)
     )
 }
 
@@ -1186,9 +1190,9 @@ fn audio_args(s: &ExportSettings) -> Vec<String> {
     }
 }
 
-/// Bitrate (kbit/s) for Media Foundation: a constant quality mode is not reliable on every
-/// hardware MFT (an unknown one is silently skipped, then it encodes at < 1 Mbit/s),
-/// hence bits per pixel: 1080p60 H.264 ≈ 6 / 10 / 15 Mbit/s, HEVC 70 %.
+/// Bitrate (kbit/s) for Media Foundation and VideoToolbox: a constant quality mode is not reliable on
+/// every hardware MFT (an unknown one is silently skipped, then it encodes at < 1 Mbit/s) and only
+/// exists on some Macs, hence bits per pixel: 1080p60 H.264 ≈ 6 / 10 / 15 Mbit/s, HEVC 70 %.
 fn mf_kbps(s: &ExportSettings, c: Codec) -> u32 {
     let (w, h) = s.output_size();
     let bpp = match s.quality {
@@ -1242,6 +1246,13 @@ fn video_args(s: &ExportSettings) -> Vec<String> {
             // `-hw_encoding 1`: without a hardware path the start fails (no software MFT);
             // `-g 250` like x264/NVENC (without it: a keyframe every 12 frames)
             a.extend(v(&["-c:v", name, "-pix_fmt", "nv12", "-hw_encoding", "1", "-g", "250"]));
+            if !matches!(s.quality, Quality::Bitrate(_)) {
+                a.extend(["-b:v".into(), format!("{}k", mf_kbps(s, c))]);
+            }
+        }
+        (c @ (Codec::H264 | Codec::Hevc), Encoder::VideoToolbox) => {
+            // `hvc1`: QuickTime and Apple devices play HEVC only with this tag
+            a.extend(v(if c == Codec::H264 { &["-c:v", "h264_videotoolbox", "-g", "250"] } else { &["-c:v", "hevc_videotoolbox", "-tag:v", "hvc1", "-g", "250"] }));
             if !matches!(s.quality, Quality::Bitrate(_)) {
                 a.extend(["-b:v".into(), format!("{}k", mf_kbps(s, c))]);
             }
@@ -1694,6 +1705,9 @@ fn encoder_probes() -> Vec<(Encoder, &'static [&'static str])> {
     ];
     if cfg!(windows) {
         v.push((Encoder::Mf, &["h264_mf", "-pix_fmt", "nv12", "-hw_encoding", "1"]));
+    }
+    if cfg!(target_os = "macos") {
+        v.push((Encoder::VideoToolbox, &["h264_videotoolbox"]));
     }
     v
 }
@@ -4869,8 +4883,9 @@ mod tests {
     #[test]
     fn encoder_chain_follows_setting_and_falls_back_to_auto() {
         use Encoder::*;
-        let all = [Software, Mf, Amf, Qsv, Nvenc];
-        assert_eq!(encoder_chain(&all, "auto"), [Nvenc, Qsv, Amf, Mf, Software]);
+        let all = [Software, Mf, Amf, Qsv, Nvenc, VideoToolbox];
+        assert_eq!(encoder_chain(&all, "auto"), [Nvenc, Qsv, Amf, Mf, VideoToolbox, Software]);
+        assert_eq!(encoder_chain(&[Software, VideoToolbox], "auto"), [VideoToolbox, Software]);
         assert_eq!(encoder_chain(&[Software, Mf], "auto"), [Mf, Software]);
         assert_eq!(encoder_chain(&[Software, Mf, Nvenc], ""), [Nvenc, Mf, Software]);
         assert_eq!(encoder_chain(&[], "auto"), [Software]);
@@ -4891,7 +4906,7 @@ mod tests {
     fn color_args_everywhere() {
         let p = Project::new("c");
         let tags = ["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"];
-        let encs = [Encoder::Software, Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::Mf];
+        let encs = [Encoder::Software, Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::Mf, Encoder::VideoToolbox];
         for format in [Format::Mp4, Format::Mov, Format::Mkv, Format::WebM] {
             for &codec in Codec::for_format(format) {
                 for (encoder, transparent) in encs.iter().flat_map(|e| [(*e, false), (*e, true)]) {
@@ -4899,7 +4914,7 @@ mod tests {
                     let a = video_args(&s);
                     assert!(a.windows(tags.len()).any(|w| w == tags), "{s:?}: {a:?}");
                     let bsf = a.iter().position(|x| x == "-bsf:v").map(|i| a[i + 1].clone());
-                    let needs = matches!(codec, Codec::H264 | Codec::Hevc) && matches!(encoder, Encoder::Qsv | Encoder::Amf | Encoder::Mf);
+                    let needs = matches!(codec, Codec::H264 | Codec::Hevc) && matches!(encoder, Encoder::Qsv | Encoder::Amf | Encoder::Mf | Encoder::VideoToolbox);
                     assert_eq!(bsf.is_some(), needs, "{s:?}: {a:?}");
                     if let Some(b) = bsf {
                         assert!(b.starts_with(if codec == Codec::H264 { "h264_metadata=" } else { "hevc_metadata=" }) && b.ends_with(":matrix_coefficients=1"), "{b}");
@@ -4949,6 +4964,32 @@ mod tests {
         }
         (s.format, s.codec) = (Format::Gif, Codec::H264);
         assert!(!args(&s).contains("_mf"));
+    }
+
+    /// VideoToolbox (macOS): bitrate by quality like Media Foundation, `hvc1` for HEVC, colour tags
+    /// in the bitstream; a custom bitrate replaces it.
+    #[test]
+    fn videotoolbox_args() {
+        let mut s = ExportSettings::from_project(&Project::new("vt"));
+        (s.width, s.height, s.fps, s.format, s.encoder, s.include_audio) = (1920, 1080, Rational::new(60, 1), Format::Mp4, Encoder::VideoToolbox, false);
+        let args = |s: &ExportSettings| codec_args(s).join(" ");
+        (s.codec, s.quality) = (Codec::H264, Quality::Recommended);
+        assert_eq!(
+            args(&s),
+            "-c:v h264_videotoolbox -g 250 -b:v 9953k -r 60/1 -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -bsf:v h264_metadata=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1 -movflags +faststart"
+        );
+        s.codec = Codec::Hevc;
+        assert!(args(&s).starts_with("-c:v hevc_videotoolbox -tag:v hvc1 -g 250 -b:v 6967k -r 60/1 "), "{}", args(&s));
+        assert!(args(&s).contains("-bsf:v hevc_metadata=video_full_range_flag=0:"), "{}", args(&s));
+        s.quality = Quality::Bitrate(8000);
+        let a = codec_args(&s);
+        assert_eq!(a.iter().filter(|x| *x == "-b:v").count(), 1, "{a:?}");
+        assert!(args(&s).contains("-b:v 8000k -maxrate 8800k"), "{}", args(&s));
+        // sections are not joined by copying (unverified), and other codecs stay in software
+        assert!(copy_unproven(&s));
+        (s.format, s.codec) = (Format::WebM, Codec::Vp9);
+        assert!(!args(&s).contains("videotoolbox"), "{}", args(&s));
+        assert_eq!(Encoder::VideoToolbox.id(), "videotoolbox");
     }
 
     #[test]

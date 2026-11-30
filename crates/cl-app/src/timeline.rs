@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use cl_core::*;
 use eframe::egui::{self, pos2, vec2, Color32, Pos2, Rect, RichText, Sense, Stroke};
+use eframe::egui::emath::GuiRounding as _;
 
 use crate::app::{App, DragAsset};
 use crate::keymap::with_key;
@@ -699,7 +700,8 @@ fn clip_head(name: &str, tags: &str, dur: &str, max_w: f32, width: impl Fn(&str)
 
 /// Text with pre-measured glyph widths: shortens like `theme::elide` or `clip_head` without laying out
 /// anew per attempt. Computes like egui: kerning to the previous glyph, glyphs rounded to whole
-/// pixels, the width ends with the unrounded advance of the last glyph.
+/// pixels, the width ends with the unrounded advance of the last glyph and is then rounded to
+/// egui's GUI grid (1/32 point), as a galley's size is.
 #[derive(Clone, Debug, PartialEq)]
 struct Measured {
     chars: Vec<char>,
@@ -722,9 +724,9 @@ impl Measured {
                 x += kern(chars[i - 1], c);
             }
             let a = adv(c);
-            ends.push(x + a);
+            ends.push((x + a).round_ui());
             x = round_px(x + a, ppp);
-            ell_at.push(x + kern(c, '…') + ell);
+            ell_at.push((x + kern(c, '…') + ell).round_ui());
         }
         Self { chars, ends, ell_at }
     }
@@ -748,8 +750,8 @@ impl Measured {
     }
 }
 
-/// Kerning per glyph pair and font, measured once (egui does not expose it):
-/// width of „ab“ minus rounded advance of a minus advance of b.
+/// Kerning per glyph pair and font, measured once (egui does not expose it): position of b in
+/// „ab“ minus the rounded advance of a. Not from the galley's width: that is rounded to 1/32 point.
 #[derive(Default)]
 struct Kerning(HashMap<(u32, egui::FontFamily, char, char), f32>);
 
@@ -764,8 +766,9 @@ impl Kerning {
         }
         Measured::new(text, ppp, |c| f.glyph_width(font, c), |a, b| {
             *self.0.entry((font.size.to_bits(), font.family.clone(), a, b)).or_insert_with(|| {
-                let w = f.layout_no_wrap(format!("{a}{b}"), font.clone(), Color32::WHITE).size().x;
-                w - round_px(f.glyph_width(font, a), ppp) - f.glyph_width(font, b)
+                let g = f.layout_no_wrap(format!("{a}{b}"), font.clone(), Color32::WHITE);
+                let x = g.rows.first().and_then(|r| r.glyphs.get(1)).map_or(0.0, |g| g.pos.x);
+                x - round_px(f.glyph_width(font, a), ppp)
             })
         })
     }
@@ -4804,7 +4807,8 @@ mod tests {
             x = round_px(w, ppp);
             prev = Some(c);
         }
-        w
+        // a galley's size is rounded to the GUI grid
+        w.round_ui()
     }
 
     #[test]
@@ -5065,15 +5069,22 @@ mod tests {
             let ctx = egui::Context::default();
             let _app = crate::saving::tests::test_app_with(ctx.clone());
             let _ = ctx.run(Default::default(), |_| {});
-            let font = egui::FontId::proportional(theme::FS_HINT);
             let tags = format!(" {} 1.50x {}", icon::GAUGE, icon::SPARKLE);
             let mut bad = Vec::new();
-            for (name, tags, dur) in [
-                ("videoplayback.mp4", tags.as_str(), "4,3 s"),
-                ("Sunset Libreville.webm", "", "12,0 s"),
-                ("something goes wrong today end what", "", ""),
-                ("a b  c", " x", "1 s"),
-            ] {
+            // several sizes: kerning and rounding land differently per font and size (SF on macOS
+            // broke at the hint size only)
+            for (size, (name, tags, dur)) in [theme::FS_HINT, 11.0, 12.5, 14.0, 17.0].into_iter().flat_map(|s| {
+                [
+                    ("videoplayback.mp4", tags.as_str(), "4,3 s"),
+                    ("Sunset Libreville.webm", "", "12,0 s"),
+                    ("something goes wrong today end what", "", ""),
+                    ("a b  c", " x", "1 s"),
+                    ("WAVE AVATAR Toyota.mov", "", "0,7 s"),
+                    ("Tfy-ry.Ty.VA.LT.wav", "", ""),
+                ]
+                .map(|t| (s, t))
+            }) {
+                let font = egui::FontId::proportional(size);
                 let sep = if dur.is_empty() { "" } else { "  " };
                 let mut kern = Kerning::default();
                 let (full, tail, m) = ctx.fonts(|f| {
@@ -5083,11 +5094,11 @@ mod tests {
                     let a = clip_head(name, tags, dur, w, |s| theme::text_width(&ctx, s, font.clone()));
                     let b = clip_head_measured(&full, name.chars().count(), &tail, w);
                     if a != b {
-                        bad.push(format!("{w}: {a:?} != {b:?}"));
+                        bad.push(format!("{size} {w}: {a:?} != {b:?}"));
                     }
                     let c = theme::elide(name, w, |s| theme::text_width(&ctx, s, font.clone()));
                     if c != m.cut(m.chars.len(), w) {
-                        bad.push(format!("elide {w}: {c:?} != {:?}", m.cut(m.chars.len(), w)));
+                        bad.push(format!("{size} elide {w}: {c:?} != {:?}", m.cut(m.chars.len(), w)));
                     }
                 }
             }

@@ -303,7 +303,7 @@ impl App {
         let Some(c) = self.clip_view(clip) else { return skip("clip is gone") };
         let ClipContent::Media { media, .. } = c.content else { return skip("not a media clip") };
         let Some(m) = self.project.media(media).cloned() else { return skip("media missing in the project") };
-        let (gen, cache) = (crate::paths::generated_dir(), crate::paths::data_dir().join("cache"));
+        let (gen, cache) = (crate::paths::generated_dir(), crate::paths::cache_dir());
         // no object point or frame: nothing to track (the inspector shows no mask status then)
         let Some(plan) = roto_plan(&c, &m, &gen, &cache) else { return skip("nothing marked") };
         // a run cancelled by a new mark may still be ending: it must not block the new one
@@ -368,7 +368,7 @@ impl App {
             let (u, v) = reg.local(p);
             ((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)).then(|| unflip(&c, (u, v)))
         };
-        let (gen, cache) = (crate::paths::generated_dir(), crate::paths::data_dir().join("cache"));
+        let (gen, cache) = (crate::paths::generated_dir(), crate::paths::cache_dir());
         let mut mark = None;
         if resp.drag_started_by(egui::PointerButton::Primary) {
             self.pick_origin = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
