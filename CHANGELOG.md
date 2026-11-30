@@ -8,7 +8,6 @@
 ### English
 
 **New**
-- **macOS preview.** Cutline now comes for Macs with Apple Silicon (macOS 11 or newer) as Cutline.app, FFmpeg included. It is a preview that has not been tested on a real Mac yet. The app is not signed: on the first start, open System Settings → Privacy & Security and click "Open Anyway".
 
 **Improved**
 
@@ -17,11 +16,22 @@
 ### Deutsch
 
 **Neu**
-- **macOS-Vorschau.** Cutline gibt es jetzt für Macs mit Apple Silicon (macOS 11 oder neuer) als Cutline.app, FFmpeg inklusive. Es ist eine Vorschau, die noch nicht auf einem echten Mac getestet wurde. Die App ist nicht signiert: Beim ersten Start in den Systemeinstellungen unter Datenschutz & Sicherheit auf „Dennoch öffnen“ klicken.
 
 **Verbessert**
 
 **Behoben**
+
+## 0.24.0 – 2026-11-30
+
+### English
+
+**New**
+- **macOS preview.** Cutline now comes for Macs with Apple Silicon (macOS 11 or newer) as Cutline.app, FFmpeg included. It is a preview that has not been tested on a real Mac yet. The app is not signed: on the first start, open System Settings → Privacy & Security and click "Open Anyway".
+
+### Deutsch
+
+**Neu**
+- **macOS-Vorschau.** Cutline gibt es jetzt für Macs mit Apple Silicon (macOS 11 oder neuer) als Cutline.app, FFmpeg inklusive. Es ist eine Vorschau, die noch nicht auf einem echten Mac getestet wurde. Die App ist nicht signiert: Beim ersten Start in den Systemeinstellungen unter Datenschutz & Sicherheit auf „Dennoch öffnen“ klicken.
 
 ## 0.23.0 – 2026-11-29
 
