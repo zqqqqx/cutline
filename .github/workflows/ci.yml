@@ -88,10 +88,21 @@ jobs:
         with:
           toolchain: stable # required with a SHA pin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - name: FFmpeg (Homebrew, for the tests)
+      - name: FFmpeg 8.1.2 (pinned, static GPL build for Apple Silicon)
         run: |
-          brew install ffmpeg
-          ffmpeg -version | head -1
+          base=https://ffmpeg.martin-riedl.de/download/macos/arm64/1783011502_8.1.2
+          mkdir -p ffmpeg-dl && cd ffmpeg-dl
+          curl -sfL -o ffmpeg.zip "$base/ffmpeg.zip"
+          curl -sfL -o ffprobe.zip "$base/ffprobe.zip"
+          shasum -a 256 ffmpeg.zip ffprobe.zip
+          unzip -q ffmpeg.zip && unzip -q ffprobe.zip
+          chmod +x ffmpeg ffprobe
+          echo "$PWD" >> $GITHUB_PATH
+          ./ffmpeg -version | head -2
+          ./ffmpeg -hide_banner -filters | grep -E " (drawtext|rubberband|whisper|subtitles|zscale|afir|loudnorm|gblur) " || true
+          ./ffmpeg -hide_banner -encoders | grep -E "videotoolbox|libx264|libx265|libvpx|libaom|libsvtav1|libopus|libmp3lame| aac " || true
+          otool -L ffmpeg | head -20
+          codesign -dv ffmpeg 2>&1 | head -8 || true
       - name: Tests
         shell: bash
         env:
