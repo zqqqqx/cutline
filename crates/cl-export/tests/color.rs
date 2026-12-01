@@ -207,7 +207,10 @@ fn check_patches(f: &Path, what: &str, fails: &mut Vec<String>) {
     // a wrong matrix or range costs 16–21 here, HDR read as SDR up to 60. Bug: the overlays mixed
     // in 4:2:0 BT.601 and the step to BT.709 lost 3 levels (measured up to 9 with the encoder);
     // now only quantisation and the encoder remain (measured up to 3; before up to 7)
-    if e.iter().any(|x| x.1 > 4) {
+    // SDR sources: 4 levels (measured: at most 3). Tone-mapped HDR sources: 6, because the tone
+    // curve differs a level or two between FFmpeg 7.1 and 8.1 (measured 5 with VP9 on 7.1); a missing
+    // conversion is about 60 off
+    if e.iter().any(|x| x.1 > if matches!(x.0, "HLG" | "PQ") { 6 } else { 4 }) {
         fails.push(format!("{what}: patches decoded as BT.709 limited differ from the input (max per clip): {e:?}"));
     }
 }
