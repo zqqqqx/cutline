@@ -61,6 +61,10 @@ fn to_value(c: &Clip) -> serde_json::Result<Value> {
     let mut v = serde_json::to_value(c)?;
     if let Some(o) = v.as_object_mut() {
         o.entry("crop").or_insert(serde_json::to_value(Crop::default())?);
+        // likewise the blend mode Normal (back to Normal must carry over too)
+        if let Some(fx) = o.get_mut("fx").and_then(|f| f.as_object_mut()) {
+            fx.entry("blend").or_insert(serde_json::to_value(Blend::Normal)?);
+        }
     }
     Ok(v)
 }
@@ -172,6 +176,27 @@ mod tests {
             panic!()
         };
         assert_eq!(s.text, "b", "text stays if it was not changed");
+    }
+
+    /// The blend mode goes to all selected clips, also back to Normal (stored only when set).
+    #[test]
+    fn blend_mode_goes_to_all_selected_clips_and_back() {
+        let mut p = Project::new("t");
+        let mk = |at: f64| Clip::new(ClipContent::Text(TextStyle { text: "a".into(), ..Default::default() }), Time::from_secs_f64(at), Time::from_secs_f64(1.0));
+        let (a, b) = (mk(0.0), mk(2.0));
+        let mut t = Track::new(TrackKind::Text);
+        t.clips = vec![a.clone(), b.clone()];
+        p.timeline.tracks.push(t);
+        let mut e = a.clone();
+        e.fx.blend = Blend::Multiply;
+        let ops = propagate(&p, &a, &e, &[a.id, b.id]);
+        let [EditOp::ReplaceClip { clip }] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!(clip.fx.blend, Blend::Multiply);
+        // both blended: back to Normal on the shown one
+        p.timeline.tracks[0].clips[1] = clip.clone();
+        let ops = propagate(&p, &e, &a, &[a.id, b.id]);
+        let [EditOp::ReplaceClip { clip }] = &ops[..] else { panic!("{ops:?}") };
+        assert_eq!(clip.fx.blend, Blend::Normal);
     }
 
     /// Colored parts go to clips with the same text only (also when they are taken away); a

@@ -1309,6 +1309,50 @@ impl App {
         self.apply_batch(ops);
     }
 
+    /// Track volume on the speaker of the track head: on hover a slider above it (own layer, takes
+    /// no room from the narrow head, like the playback volume). One drag is one undo step.
+    fn track_volume_popup(&mut self, ui: &egui::Ui, icon: &egui::Response, track: TrackId, db: f32) {
+        let pop = icon.id.with("volume");
+        let last: Option<Rect> = ui.data(|d| d.get_temp(pop));
+        let keep = last.is_some_and(|rect| {
+            let near = rect.expand(8.0);
+            ui.input(|i| {
+                i.pointer.hover_pos().is_some_and(|p| near.contains(p))
+                    || (i.pointer.primary_down() && i.pointer.press_origin().is_some_and(|p| near.contains(p)))
+            })
+        });
+        if !(icon.hovered() || keep) {
+            ui.data_mut(|d| d.remove::<Rect>(pop));
+            return;
+        }
+        let area = egui::Area::new(pop)
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(icon.rect.left_top() - vec2(0.0, 2.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(170.0);
+                    let mut v = db;
+                    let e = ui.horizontal(|ui| crate::widgets::Slider::new(&mut v, Track::VOLUME_DB).default(0.0).suffix(" dB").decimals(1).show(ui)).inner;
+                    // revision before the drag: everything until the release is folded into one step
+                    let start = pop.with("rev");
+                    if e.changed {
+                        if ui.data(|d| d.get_temp::<u64>(start)).is_none() {
+                            let rev = self.doc.lock().unwrap_or_else(|e| e.into_inner()).revision();
+                            ui.data_mut(|d| d.insert_temp(start, rev));
+                        }
+                        self.apply(EditOp::SetTrackVolume { track, volume_db: v });
+                    }
+                    if e.commit {
+                        if let Some(rev) = ui.data_mut(|d| d.remove_temp::<u64>(start)) {
+                            self.doc.lock().unwrap_or_else(|e| e.into_inner()).squash_since(rev);
+                        }
+                    }
+                });
+            });
+        ui.data_mut(|d| d.insert_temp(pop, area.response.rect));
+    }
+
     fn row_height(&self, t: &Track) -> f32 {
         if t.collapsed {
             return COLLAPSED_H;
@@ -3177,6 +3221,8 @@ impl App {
                     2,
                     if tr.muted {
                         icon::SPEAKER_SLASH
+                    } else if tr.volume_db < 0.0 {
+                        icon::SPEAKER_LOW
                     } else {
                         icon::SPEAKER_HIGH
                     },
@@ -3234,9 +3280,14 @@ impl App {
                 if !head_bg.contains(c) {
                     continue;
                 }
-                let br = ui
-                    .interact(r, ui.id().with(("trk", tr.id, *k)), Sense::click())
-                    .on_hover_text(crate::tr(*tip));
+                let tip = match k {
+                    2 => format!("{}\n{}: {} dB", crate::tr(*tip), crate::tr("Track volume"), theme::local_num(format!("{:+.1}", tr.volume_db))),
+                    _ => crate::tr(*tip),
+                };
+                let br = ui.interact(r, ui.id().with(("trk", tr.id, *k)), Sense::click()).on_hover_text(tip);
+                if *k == 2 {
+                    self.track_volume_popup(ui, &br, tr.id, tr.volume_db);
+                }
                 if br.hovered() {
                     hp.rect_filled(r, theme::R_CTRL, theme::BG_RAISED());
                 }

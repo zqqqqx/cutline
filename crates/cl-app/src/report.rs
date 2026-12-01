@@ -466,8 +466,8 @@ pub fn on_panic(info: &str, thread: Option<&str>, backtrace: &str) {
 
 // ---------- crash of the previous session ----------
 
-/// Previous session from the log text (last session start to the end): its last crash (or an
-/// unexpected end without a panic) and whether that already went out.
+/// Previous session from the log text (last session start to the end): its last crash and
+/// whether that already went out; `None` without a recorded panic.
 pub fn previous(text: &str) -> Option<(Report, bool)> {
     // the last session start, written by this version or an older one (German markers)
     let at = text.lines().rev().find(|l| crate::applog::start_pid(l).is_some()).map(|l| l.as_ptr() as usize - text.as_ptr() as usize)?;
@@ -510,12 +510,9 @@ pub fn previous(text: &str) -> Option<(Report, bool)> {
             log.push(body.to_string());
         }
     }
-    let mut r = crash.unwrap_or_else(|| Report {
-        panic: true,
-        message: "unexpected exit without a recorded panic".into(),
-        area: "session".into(),
-        ..Default::default()
-    });
+    // without a recorded panic (power loss, Windows shutdown, ended from outside) there is nothing to
+    // report: no trace, only noise; the calm notice with „Export log“ still shows
+    let mut r = crash?;
     r.log = log.split_off(log.len().saturating_sub(TAIL));
     r.system = system;
     r.source = "crash-prompt";
@@ -960,10 +957,11 @@ mod tests {
         let (r, sent) = previous(&new).unwrap();
         assert!(!sent && r.panic && r.message == "index out of bounds" && r.thread.as_deref() == Some("main"), "{}", r.message);
         assert!(r.backtrace.contains("cl_app::timeline::draw") && r.log.len() == 4);
-        // killed without a panic: still a report, with the log tail
+        // Sentry finding: killed, shut down or power lost without a panic sent traceless reports.
+        // Now nothing to send or offer – the unclean end itself is still noticed (calm notice)
         let killed = LOG.split("2026-11-26 09:00:03").next().unwrap();
-        let (r, _) = previous(killed).unwrap();
-        assert!(r.message.contains("unexpected exit") && r.backtrace.is_empty() && r.log.len() == 4);
+        assert!(previous(killed).is_none(), "no report without a recorded panic");
+        assert!(crate::applog::unclean_exit(killed, |_| false), "the notice still shows");
     }
 
     #[test]

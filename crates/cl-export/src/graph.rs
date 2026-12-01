@@ -227,17 +227,68 @@ const STATEFUL: &[&str] = &["noise", "tmix", "deflicker", "hqdn3d", "random", "m
 /// at least 1 s lead for decoder and frame rate conversion. 0 for clips whose picture or
 /// audio depends on the history (speed, reverse, speed curve, slow motion, chroma key).
 pub(crate) fn lead_skip(c: &Clip, start: Time) -> f64 {
-    let into = (start - c.start).as_secs_f64();
-    let plain = (c.speed - 1.0).abs() < 1e-6
-        && !c.fx.reverse
-        && c.fx.speed_curve.is_none()
-        && !c.fx.smooth_slowmo
-        && c.fx.cutout.is_none()
-        && c.fx.person.is_none();
-    if !plain || into < 2.0 {
+    if !time_plain(c) || c.fx.cutout.is_some() || c.fx.person.is_some() {
         return 0.0;
     }
-    (into - 1.0).floor()
+    skip_with_lead(c, start, 1.0)
+}
+
+/// Source time runs 1:1 with clip time (no speed, reverse, speed curve or slow motion).
+fn time_plain(c: &Clip) -> bool {
+    (c.speed - 1.0).abs() < 1e-6 && !c.fx.reverse && c.fx.speed_curve.is_none() && !c.fx.smooth_slowmo
+}
+
+/// Whole seconds a window starting at `start` may skip of a clip that begins earlier, keeping at
+/// least `lead` seconds before the window.
+fn skip_with_lead(c: &Clip, start: Time, lead: f64) -> f64 {
+    let into = (start - c.start).as_secs_f64();
+    if into < lead + 1.0 {
+        return 0.0;
+    }
+    (into - lead).floor()
+}
+
+/// Lead-in (s) the clip's audio chain needs before a jumped-in window so that its result there
+/// matches the clip decoded from its start: 1 s for filters with no or short memory (EQ, filters,
+/// echo, volume), [`SETTLE_LEAD`] for level followers and noise trackers, reverb at least its
+/// impulse response (tail incl. pre-delay) plus the pre-delay again. `None`: a filter whose state
+/// cannot be bounded (pitch shift, time stretch, vibrato phase, FFT resynthesis) – no jump.
+pub(crate) fn audio_lead(a: &AudioFx) -> Option<f64> {
+    // the reverb (convolution, its impulse response built in the graph) is bounded by its length
+    let mut lead = match a.reverb > 0.0 {
+        true => cl_fx::audio::reverb_tail(a) + a.reverb_predelay.clamp(0.0, 100.0) as f64 / 1000.0 + 1.0,
+        false => 1.0f64,
+    };
+    let dry = AudioFx { reverb: 0.0, ..a.clone() };
+    for f in cl_fx::audio::audio_chain(&dry).iter().flat_map(|s| s.split(',')) {
+        match f.split('=').next().unwrap_or("").trim() {
+            "volume" | "highpass" | "lowpass" | "bandreject" | "bass" | "treble" | "equalizer" | "aformat" | "aresample"
+            | "acrusher" | "extrastereo" | "aecho" => {}
+            "acompressor" | "agate" | "alimiter" | "afftdn" | "adeclick" | "loudnorm" => lead = lead.max(SETTLE_LEAD),
+            // also the pieces of quoted expressions (robot voice): unknown, no jump
+            _ => return None,
+        }
+    }
+    Some(lead)
+}
+
+/// Lead-in for filters that follow the level or the noise floor (compressor, gate, limiter, noise
+/// reduction, loudness): their attack/release and tracking times are well below a second, the
+/// loudness window is 3 s.
+const SETTLE_LEAD: f64 = 8.0;
+
+/// [`lead_skip`] for the sound. Picture-only effects (cut-out, person) do not matter. A clip with an
+/// audio chain jumps only with `settle` (preview: the filters settle in the [`audio_lead`] lead-in,
+/// the export computes such clips from their start). Speed ≠ 1 never jumps: `atempo` frames its
+/// windows from its first sample, so a jumped window would not join the neighbour sample-exactly.
+pub(crate) fn audio_skip(c: &Clip, start: Time, settle: bool) -> f64 {
+    if !time_plain(c) {
+        return 0.0;
+    }
+    match audio_lead(&c.audio) {
+        Some(lead) if settle || cl_fx::audio::audio_chain(&c.audio).is_empty() => skip_with_lead(c, start, lead),
+        _ => 0.0,
+    }
 }
 
 /// [`lead_skip`] for the picture: rounded down to a common multiple of source frame, project frame
@@ -865,8 +916,8 @@ fn frame_span(ctx: &Ctx, start: Time, end: Time) -> (i64, i64, f64) {
 }
 
 /// Place the sprite covering `start..end` (absolute timeline times) on `cur`: on the frames
-/// [`frame_span`] gives, its first frame on the first of them.
-fn place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time) -> String {
+/// [`frame_span`] gives, its first frame on the first of them. `fmt`: overlay format option.
+fn place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, fmt: &str) -> String {
     let (n0, n1, fd) = frame_span(ctx, start, end);
     let t0 = n0 as f64 * fd;
     let shifted = ctx.label("pl");
@@ -887,10 +938,69 @@ fn place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time) -> Strin
     // frames n0..n1 with half-frame margins: frame times are never compared for equality
     let (a, b) = ((n0.max(0) as f64 - 0.5) * fd, (n1 as f64 - 0.5) * fd);
     ctx.graph.push(format!(
-        "[{cur}][{shifted}]overlay=x='(W-w)/2+{x}':y='(H-h)/2+{y}':eval=frame:eof_action=pass{}:enable='between(t,{},{})'[{out}]",
-        if ctx.alpha { ":format=auto" } else { "" },
+        "[{cur}][{shifted}]overlay=x='(W-w)/2+{x}':y='(H-h)/2+{y}':eval=frame:eof_action=pass{fmt}:enable='between(t,{},{})'[{out}]",
         f(a),
         f(b)
+    ));
+    out
+}
+
+/// Place the sprite with blend mode `m` ([`Blend::mix`]): only on its frames (like [`effect_layer`]),
+/// the image below in RGB, the sprite laid on a full frame of the mode's neutral colour (fades it by
+/// its alpha), both mixed by FFmpeg `blend`, the result laid back over the image.
+fn blend_place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, m: Blend) -> String {
+    let (n0, n1, fd) = frame_span(ctx, start, end);
+    let n0m = n0.max(0);
+    if n1 <= n0m {
+        return cur.to_string();
+    }
+    let rgb = if ctx.alpha { "gbrap" } else { "gbrp" };
+    let (a, b, bw, nt) = (ctx.label("ba"), ctx.label("bb"), ctx.label("bw"), ctx.label("bn"));
+    ctx.graph.push(format!("[{cur}]split=2[{a}][{b}]"));
+    ctx.graph.push(format!("[{b}]trim=start_frame={n0m}:end_frame={n1},setpts=PTS-STARTPTS,format={rgb}[{bw}]"));
+    let neutral = if m.neutral() > 0.5 { "white" } else { "black" };
+    ctx.graph.push(format!(
+        "color=c={neutral}:s={}x{}:r={},trim=end_frame={},format=gbrp[{nt}]",
+        ctx.w,
+        ctx.h,
+        ctx.fps,
+        n1 - n0m
+    ));
+    // window time 0 = first frame of the clip (if the export starts inside it, `place` trims the sprite)
+    let export_start = ctx.start;
+    if n0 > 0 {
+        ctx.start = start;
+    }
+    let top = place(ctx, &nt, sp, start, end, ":format=gbrp");
+    ctx.start = export_start;
+    let mode = match m {
+        Blend::Normal => "normal",
+        Blend::Multiply => "multiply",
+        Blend::Screen => "screen",
+        Blend::Add => "addition",
+        Blend::Darken => "darken",
+        Blend::Lighten => "lighten",
+    };
+    let (ty, pre, pad, win, out) = (ctx.label("bt"), ctx.label("bp"), ctx.label("bpad"), ctx.label("bwin"), ctx.label("base"));
+    ctx.graph.push(format!("[{top}]format={rgb}[{ty}]"));
+    // the alpha of the image below stays
+    let keep_alpha = if ctx.alpha { ":c3_opacity=0" } else { "" };
+    ctx.graph.push(format!("[{bw}][{ty}]blend=all_mode={mode}{keep_alpha},format=rgba,setsar=1[{pre}]"));
+    // blank frames before it from their own source (see `effect_layer`)
+    if n0m > 0 {
+        ctx.graph.push(format!(
+            "color=c=black@0.0:s={}x{}:r={},trim=end_frame={n0m},format=rgba,setsar=1[{pad}]",
+            ctx.w, ctx.h, ctx.fps
+        ));
+        ctx.graph.push(format!("[{pad}][{pre}]concat=n=2:v=1:a=0[{win}]"));
+    } else {
+        ctx.graph.push(format!("[{pre}]null[{win}]"));
+    }
+    ctx.graph.push(format!(
+        "[{a}][{win}]overlay=eof_action=pass{}:enable='between(t,{},{})'[{out}]",
+        if ctx.alpha { ":format=auto" } else { "" },
+        f((n0m as f64 - 0.5) * fd),
+        f((n1 as f64 - 0.5) * fd)
     ));
     out
 }
@@ -1300,7 +1410,12 @@ pub(crate) fn video_part(ctx: &mut Ctx, p: &Project, end: Time, dur: Time) -> Re
                 sprite_for(ctx, &proj, c, skip)?
             };
             let Some(sp) = sprite else { continue };
-            cur = place(ctx, &cur, &sp, g_start, g_end);
+            // shortcut: a transition group blends with its first clip's mode (the preview uses each clip's own
+            // mode outside the blended window); per-clip modes inside a group if someone mixes them
+            cur = match group[0].fx.blend {
+                Blend::Normal => place(ctx, &cur, &sp, g_start, g_end, if ctx.alpha { ":format=auto" } else { "" }),
+                m => blend_place(ctx, &cur, &sp, g_start, g_end, m),
+            };
         }
     }
     Ok(cur)
@@ -1322,7 +1437,8 @@ pub fn audible_clips(p: &Project, start: Time, end: Time) -> impl Iterator<Item 
     p.timeline
         .tracks
         .iter()
-        .filter(|tr| !tr.muted && matches!(tr.kind, TrackKind::Video | TrackKind::Audio))
+        // a track at −60 dB is silent, like a clip at −60 dB
+        .filter(|tr| !tr.muted && tr.volume_db > -59.9 && matches!(tr.kind, TrackKind::Video | TrackKind::Audio))
         .flat_map(|tr| tr.clips.iter())
         .filter(move |c| !c.disabled && c.end() + Time::from_secs_f64(cl_fx::audio::reverb_tail(&c.audio)) > start && c.start < end)
         .filter(|c| c.volume_db > -59.9 || !c.keyframes.get(Prop::Volume).is_empty())
@@ -1342,8 +1458,10 @@ pub(crate) struct AudioOpts {
     pub wait_probe: bool,
     /// Limiter at the end; off in sections, there it runs once over the whole
     pub limiter: bool,
-    /// Section: long clips via `-ss` close to the start (see [`lead_skip`])
+    /// Section: long clips via `-ss` close to the start (see [`audio_skip`])
     pub lead: bool,
+    /// Preview: clips with an audio chain jump too, the filters settle in a lead-in ([`audio_lead`])
+    pub settle: bool,
     /// One input per file and position instead of per clip (preview windows with very many clips)
     pub shared: bool,
     /// Leave out files whose audio FFmpeg cannot read instead of failing the whole mix
@@ -1378,6 +1496,17 @@ pub(crate) fn share_inputs(ranges: &[(usize, f64, f64)], gap: f64) -> (Vec<usize
         of[i] = groups.len() - 1;
     }
     (of, groups)
+}
+
+/// The gain step of a clip: its volume (or volume keyframes) plus the volume of its track, in dB.
+pub(crate) fn volume_step(c: &Clip, track_db: f32) -> Option<String> {
+    let vol = c.keyframes.get(Prop::Volume);
+    if vol.is_empty() {
+        let db = c.volume_db + track_db;
+        return (db.abs() > 0.01).then(|| format!("volume={db:.2}dB"));
+    }
+    let pts: Vec<(f64, f64)> = vol.iter().map(|k| (k.t.as_secs_f64(), (k.v + track_db) as f64)).collect();
+    Some(format!("volume='pow(10,({})/20)':eval=frame", piecewise_expr(&pts, "t")))
 }
 
 /// Audio: all audible clips (speed, reverse, volume keyframes,
@@ -1421,13 +1550,20 @@ pub(crate) fn audio_part(
         *next_input += groups.len();
         shared = of.iter().enumerate().map(|(j, &g)| (first + g, ranges[j].1 - groups[g].1)).collect();
     }
+    let track_db: std::collections::HashMap<ClipId, f32> = p
+        .timeline
+        .tracks
+        .iter()
+        .filter(|t| t.volume_db != 0.0)
+        .flat_map(|t| t.clips.iter().map(move |c| (c.id, t.volume_db)))
+        .collect();
     let mut taken = std::collections::HashMap::<usize, usize>::new();
     let mut labels = Vec::new();
     for (j, (c, m)) in clips.into_iter().enumerate() {
         let dur = c.duration.as_secs_f64();
         let (seg_in, seg_len) = source_segment(c);
         // jump to the section start only without speed and without audio processing with memory
-        let skip = if o.lead && !o.shared && cl_fx::audio::audio_chain(&c.audio).is_empty() { lead_skip(c, start) } else { 0.0 };
+        let skip = if o.lead && !o.shared { audio_skip(c, start, o.settle) } else { 0.0 };
         let mut chain = Vec::new();
         let (i, mut src) = if o.shared {
             let (g, off) = shared[j];
@@ -1504,21 +1640,7 @@ pub(crate) fn audio_part(
         chain.push(format!("apad=whole_dur={}", f(keep - skip)));
         chain.push(format!("atrim=0:{}", f(keep)));
         chain.push(if skip > 0.0 { format!("asetpts=PTS-STARTPTS+{}/TB", f(skip)) } else { "asetpts=PTS-STARTPTS".into() });
-        let vol = c.keyframes.get(Prop::Volume);
-        if vol.is_empty() {
-            if c.volume_db.abs() > 0.01 {
-                chain.push(format!("volume={:.2}dB", c.volume_db));
-            }
-        } else {
-            let pts: Vec<(f64, f64)> = vol
-                .iter()
-                .map(|k| (k.t.as_secs_f64(), k.v as f64))
-                .collect();
-            chain.push(format!(
-                "volume='pow(10,({})/20)':eval=frame",
-                piecewise_expr(&pts, "t")
-            ));
-        }
+        chain.extend(volume_step(c, track_db.get(&c.id).copied().unwrap_or(0.0)));
         // fades at most as long as the clip (split/speed/trim shorten it), otherwise
         // FFmpeg rejects a negative `st`
         let (fade_in, fade_out) = (c.fade_in.as_secs_f64().min(dur), c.fade_out.as_secs_f64().min(dur));

@@ -199,6 +199,12 @@ Keyframe all	Keyframe alle
 Keyframe position, size and rotation at the playhead	Position, Größe und Drehung am Playhead festhalten
 Blend	Mischen
 Opacity	Deckkraft
+Blend mode	Mischmodus
+Multiply	Multiplizieren
+Screen	Negativ multiplizieren
+Add~blend	Addieren
+Darken	Abdunkeln
+Lighten	Aufhellen
 Flip	Spiegeln
 Horizontal	Horizontal
 Vertical	Vertikal
@@ -1807,6 +1813,7 @@ Project could not be opened	Projekt konnte nicht geöffnet werden
 Speech recognition	Spracherkennung
 “{}” downloaded	„{}“ geladen
 Track view	Spuransicht
+Track volume	Spurlautstärke
 Command search	Befehlssuche
 Search commands	Befehl suchen
 Previous frame	Ein Bild zurück

@@ -685,7 +685,7 @@ fn timeline_json(p: &Project) -> Value {
             "index": i,
             "track_id": t.id.to_string(),
             "kind": format!("{:?}", t.kind),
-            "main": t.main, "locked": t.locked, "hidden": t.hidden, "muted": t.muted,
+            "main": t.main, "locked": t.locked, "hidden": t.hidden, "muted": t.muted, "volume_db": t.volume_db,
             "clips": t.clips.iter().map(|c| json!({
                 "clip_id": c.id.to_string(),
                 "label": c.label(p),

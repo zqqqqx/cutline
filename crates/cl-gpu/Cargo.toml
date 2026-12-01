@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cl-core.workspace = true
 # exactly the versions eframe already brings (Cargo.lock); backends as there
 wgpu = { version = "24.0.5", default-features = false, features = ["wgsl"] }
 naga = { version = "24.0.0", features = ["wgsl-in"] }

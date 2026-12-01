@@ -324,6 +324,8 @@ pub struct App {
     pub copy_marker: bool,
     /// Clip with a running edit in the inspector (preview, not yet in the history)
     pub live: Option<Clip>,
+    /// Open color picker: the history revision its changes are folded into one step from
+    picker_rev: Option<u64>,
     /// Space bar of this frame, intercepted before drawing (see [`hold_space`])
     held_keys: Vec<egui::Event>,
     /// Play key: tap or hold (fast playback), and which key is held
@@ -584,6 +586,7 @@ impl App {
             paste_track: None,
             copy_marker: false,
             live: None,
+            picker_rev: None,
             held_keys: Vec::new(),
             play_hold: PlayHold::Idle,
             play_hold_key: None,
@@ -677,6 +680,7 @@ impl App {
             proxies: Default::default(),
             ui_ctx: cc.egui_ctx.clone(),
         };
+        app.core.set_speed(last_used.4, 0.0);
         app.register_fonts(&cc.egui_ctx);
         crate::brand::publish(&cc.egui_ctx, &app.brand);
         app.prewarm_sounds();
@@ -760,7 +764,28 @@ impl App {
         r
     }
 
+    /// Everything between opening a color picker and closing it is one undo step (each click
+    /// in the picker commits on its own). Call once per frame, after the UI.
+    pub fn fold_picker_steps(&mut self, ctx: &egui::Context) {
+        if !crate::widgets::color_picker_open(ctx) {
+            self.picker_rev = None;
+            return;
+        }
+        let mut doc = self.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let now = doc.revision();
+        match self.picker_rev {
+            Some(rev) if now > rev => {
+                doc.squash_since(rev);
+                // the folded step now stands for one change: the next one joins it
+                self.picker_rev = Some(now - 1);
+            }
+            Some(rev) if now == rev => {}
+            _ => self.picker_rev = Some(now),
+        }
+    }
+
     pub fn undo(&mut self) {
+        self.picker_rev = None;
         self.live = None;
         let r = self.doc.lock().unwrap_or_else(|e| e.into_inner()).undo();
         match r {
@@ -788,6 +813,7 @@ impl App {
     pub fn history_step(&mut self, steps: isize) {
         self.commit_live();
         self.live = None;
+        self.picker_rev = None;
         let n = self.doc.lock().unwrap_or_else(|e| e.into_inner()).step(steps);
         if n > 0 {
             let what = if steps < 0 { self.t("undo") } else { self.t("redo") };
@@ -803,6 +829,7 @@ impl App {
     }
 
     pub fn redo(&mut self) {
+        self.picker_rev = None;
         self.live = None;
         let r = self.doc.lock().unwrap_or_else(|e| e.into_inner()).redo();
         match r {
@@ -1610,17 +1637,11 @@ impl App {
         c.beats.clear();
         c.audio_stream = None;
         c.extracted_streams.clear();
-        let (start, duration) = (c.start, c.duration);
         self.live = None;
-        // the timing op cuts the clip to the end of a shorter source
-        self.apply(EditOp::Batch {
-            label: "Replace clip".into(),
-            ops: vec![
-                EditOp::ReplaceClip { clip: c },
-                EditOp::SetClipTiming { clip, start, duration, source_in: Time::ZERO },
-            ],
-        })
-        .is_some()
+        // the op starts the new source from its beginning and cuts the clip to a shorter one;
+        // nothing ripples, a gap stays (also on the main track with the magnet)
+        self.apply(EditOp::Batch { label: "Replace clip".into(), ops: vec![EditOp::ReplaceClip { clip: c }] })
+            .is_some()
     }
 
     /// Import `path` and replace the source of `clip` with it, one undo step together.
@@ -3852,6 +3873,7 @@ impl eframe::App for App {
         self.drag_ghost(ctx);
         self.draw_toasts(ctx);
         theme::focus_ring(ctx);
+        self.fold_picker_steps(ctx);
         self.sync_project();
         self.autosave();
     }
@@ -3902,7 +3924,7 @@ fn audio_signature(p: &Project) -> u64 {
         if !matches!(t.kind, TrackKind::Video | TrackKind::Audio) {
             continue;
         }
-        (t.id, t.muted, t.hidden).hash(&mut h);
+        (t.id, t.muted, t.hidden, t.volume_db.to_bits()).hash(&mut h);
         for c in &t.clips {
             let ClipContent::Media { media, .. } = &c.content else {
                 continue;
@@ -3955,8 +3977,10 @@ fn audio_signature_follows_reverb_and_strengths() {
     seen.push(audio_signature(&p));
     a(&mut p).voice_amount = 0.5;
     seen.push(audio_signature(&p));
+    p.timeline.tracks[0].volume_db = -12.0;
+    seen.push(audio_signature(&p));
     seen.dedup();
-    assert_eq!(seen.len(), 6, "every step changes the signature");
+    assert_eq!(seen.len(), 7, "every step changes the signature");
 }
 
 impl App {
@@ -5158,4 +5182,75 @@ fn extracting_two_audio_streams_keeps_both_audible() {
     app.undo();
     app.sync_project();
     assert_eq!(app.project.timeline, before.timeline, "one undo step");
+}
+
+/// Window finding: picking a hue and then clicking the color field were two undo steps. Everything
+/// between opening a color picker and closing it is one step, for every caller of `color_button`.
+#[test]
+fn color_picker_changes_are_one_undo_step() {
+    let mut app = crate::saving::tests::test_app();
+    app.set_doc(Project::new("Picker"));
+    let ctx = egui::Context::default();
+    let click = |p: egui::Pos2| {
+        vec![
+            egui::Event::PointerMoved(p),
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]
+    };
+    // move, press and release in frames of their own, as real input comes
+    // like an inspector row: every change in the picker is committed at once
+    let frame = |app: &mut App, events: Vec<egui::Event>| {
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 800.0))),
+            ..Default::default()
+        };
+        let (mut button, mut open) = (egui::Rect::NOTHING, false);
+        let _ = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut rgba = app.project.settings.platform.as_deref().map_or([200, 0, 0, 255], |p| {
+                    let v: Vec<u8> = p.split(',').map(|n| n.parse().unwrap()).collect();
+                    [v[0], v[1], v[2], v[3]]
+                });
+                // egui's color button: interact size at the cursor
+                button = egui::Rect::from_min_size(ui.cursor().min, ui.spacing().interact_size);
+                if crate::widgets::color_button(ui, &mut rgba) {
+                    let mut s = app.project.settings.clone();
+                    s.platform = Some(rgba.map(|n| n.to_string()).join(","));
+                    app.apply(EditOp::SetSettings { settings: s });
+                }
+            });
+            app.fold_picker_steps(ctx);
+            open = crate::widgets::color_picker_open(ctx);
+        });
+        (button, open)
+    };
+    let steps = |app: &App| app.doc.lock().unwrap().undo_entries().len();
+    let (button, _) = frame(&mut app, vec![]);
+    for e in click(button.center()) {
+        frame(&mut app, vec![e]);
+    }
+    assert!(frame(&mut app, vec![]).1, "the picker is open");
+    // two clicks at different places in the saturation/value field (below the number row)
+    for p in [button.max + vec2(60.0, 120.0), button.max + vec2(200.0, 220.0)] {
+        let before = app.project.settings.platform.clone();
+        for e in click(p) {
+            frame(&mut app, vec![e]);
+        }
+        frame(&mut app, vec![]);
+        assert_ne!(app.project.settings.platform, before, "the click at {p:?} changes the color");
+    }
+    assert_eq!(steps(&app), 1, "both picker clicks are one step");
+    frame(&mut app, vec![egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+    assert!(!frame(&mut app, vec![]).1, "Esc closes the picker");
+    app.undo();
+    app.sync_project();
+    assert_eq!(app.project.settings.platform, None, "one Ctrl+Z restores the old color");
+    // a later change outside the picker stays its own step
+    let mut s = app.project.settings.clone();
+    s.snapping = !s.snapping;
+    app.apply(EditOp::SetSettings { settings: s });
+    frame(&mut app, vec![]);
+    assert_eq!(steps(&app), 1);
 }

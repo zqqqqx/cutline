@@ -59,6 +59,57 @@ fn clip_plays_chosen_audio_stream() {
     }
 }
 
+/// Track volume: a tone on a track at −12 dB exports about 12 dB lower than at 0 dB, and the
+/// preview window plays the same level as the export.
+#[test]
+fn track_volume_lowers_export_and_preview_alike() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let w = dir.path().join("tone.wav");
+    let ok = cl_media::ffmpeg_command().unwrap().args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=3"]).arg(&w).status().unwrap().success();
+    assert!(ok);
+    let m = cl_media::probe(&w).unwrap();
+    let project = |db: f32| {
+        let mut p = Project::new("t");
+        let mut t = Track::new(TrackKind::Audio);
+        t.volume_db = db;
+        let mut c = Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Audio }, Time::ZERO, Time(2_000_000));
+        c.volume_db = -2.0;
+        t.clips.push(c);
+        p.timeline.tracks.push(t);
+        p.media.push(m.clone());
+        p
+    };
+    let export = |db: f32| {
+        let p = project(db);
+        let out = dir.path().join(format!("{db}.wav"));
+        let mut s = cl_export::ExportSettings::from_project(&p);
+        s.format = cl_export::Format::Wav;
+        let job = cl_export::build(&p, &s, &|_| None, &out).unwrap();
+        cl_export::run(&job, std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), |_| {}).unwrap();
+        let o = cl_media::ffmpeg_command().unwrap().args(["-v", "error", "-ss", "0.5", "-t", "1", "-i"]).arg(&out).args(["-af", "pan=mono|c0=c0", "-ar", "48000", "-f", "f32le", "-"]).output().unwrap();
+        assert!(o.status.success());
+        // left channel only, as read from the preview (a `-ac 1` downmix would add 3 dB)
+        let x: Vec<f32> = o.stdout.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        amp(&x, 440.0)
+    };
+    let preview = |db: f32| {
+        let (mut child, _wd) = cl_export::spawn_audio_window(&project(db), Time(500_000), Time(1_500_000), 48000).unwrap();
+        let mut raw = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut raw).unwrap();
+        assert!(child.wait().unwrap().success());
+        let x: Vec<f32> = raw.chunks_exact(8).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        amp(&x, 440.0)
+    };
+    let (full, low) = (export(0.0), export(-12.0));
+    let drop = 20.0 * (low / full).log10();
+    assert!(full > 0.02 && (drop + 12.0).abs() < 0.5, "export −12 dB track: {drop:.2} dB ({full} → {low})");
+    let heard = preview(-12.0);
+    assert!((20.0 * (heard / low).log10()).abs() < 0.5, "preview {heard} vs export {low}");
+}
+
 /// „Extract audio“ twice on a file with two streams (300 Hz / 900 Hz): the WAV export holds each
 /// stream once, the stream extracted from the video is not doubled and the video's other stream
 /// stays audible.

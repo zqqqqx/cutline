@@ -14,6 +14,7 @@ fn variant(op: &EditOp) -> &'static str {
         EditOp::AddTrack { .. } => "AddTrack",
         EditOp::SetTrackFlags { .. } => "SetTrackFlags",
         EditOp::SetTrackView { .. } => "SetTrackView",
+        EditOp::SetTrackVolume { .. } => "SetTrackVolume",
         EditOp::AddClip { .. } => "AddClip",
         EditOp::RemoveClip { .. } => "RemoveClip",
         EditOp::SplitClip { .. } => "SplitClip",
@@ -48,7 +49,7 @@ fn variant(op: &EditOp) -> &'static str {
         EditOp::Batch { .. } => "Batch",
     }
 }
-const VARIANTS: usize = 36;
+const VARIANTS: usize = 37;
 
 fn track_of(p: &Project, c: ClipId) -> TrackId {
     p.find_clip(c).unwrap().0.id
@@ -68,6 +69,7 @@ fn every_op_applies_undoes_and_redoes_exactly() {
         Box::new(|_| EditOp::AddTrack { kind: TrackKind::Sticker }),
         Box::new(move |p| EditOp::SetTrackFlags { track: track_of(p, a1), locked: false, hidden: true, muted: true }),
         Box::new(move |p| EditOp::SetTrackView { track: track_of(p, a1), collapsed: true, height: 1.5 }),
+        Box::new(move |p| EditOp::SetTrackVolume { track: track_of(p, a1), volume_db: -12.0 }),
         Box::new(move |_| EditOp::AddClip { track: None, clip: media_clip(&audio, 10.0, 1.0) }),
         Box::new(move |_| EditOp::RemoveClip { clip: t2 }),
         Box::new(move |_| EditOp::SplitClip { clip: v1, at: s(2.0) }),
@@ -638,4 +640,56 @@ fn track_height_is_limited() {
         d.apply(EditOp::SetTrackView { track: t, collapsed: false, height: given }, OpSource::Ui).unwrap();
         assert_eq!(d.project().timeline.tracks.iter().find(|x| x.id == t).unwrap().height, want);
     }
+}
+
+/// Track volume: clamped to −60…+12 dB, one undo step, stored only when not 0 and
+/// a format-8 project (without the field) loads unchanged and is saved as the current format
+#[test]
+fn track_volume_is_limited_undoable_and_old_projects_load() {
+    const { assert!(PROJECT_SCHEMA_VERSION >= 9) };
+    let mut d = Document::new(Project::new("x"));
+    let Ok(OpOutput::Track(t)) = d.apply(EditOp::AddTrack { kind: TrackKind::Audio }, OpSource::Ui) else { panic!() };
+    let json = d.project().to_json();
+    assert!(!json.contains("volume_db"), "{json}");
+    let old = json.replace(&format!("\"schema_version\": {PROJECT_SCHEMA_VERSION}"), "\"schema_version\": 8");
+    assert_ne!(old, json);
+    let back = Project::from_json(&old).unwrap();
+    assert_eq!(&back, d.project());
+    assert_eq!(back.to_json(), json);
+    let vol = |d: &Document| d.project().timeline.tracks[0].volume_db;
+    for (given, want) in [(-99.0, -60.0), (40.0, 12.0), (-12.5, -12.5)] {
+        d.apply(EditOp::SetTrackVolume { track: t, volume_db: given }, OpSource::Ui).unwrap();
+        assert_eq!(vol(&d), want);
+    }
+    assert!(d.project().to_json().contains("\"volume_db\": -12.5"));
+    assert_eq!(Project::from_json(&d.project().to_json()).unwrap(), *d.project());
+    d.undo().unwrap();
+    assert_eq!(vol(&d), 12.0, "one step back");
+}
+
+/// Owner's rule: replacing a clip's source never ripples. A shorter file shortens the clip and
+/// leaves a gap, also on the main track with the magnet on (before, the following clips moved left).
+#[test]
+fn replace_with_a_shorter_source_leaves_a_gap() {
+    let Rich { mut doc, v1, v2, .. } = rich();
+    assert!(doc.project().settings.main_track_magnet);
+    let short = media(MediaKind::Video, 2.0);
+    apply(&mut doc, EditOp::ImportMedia { media: short.clone() });
+    let before = doc.project().clone();
+    let mut c = doc.project().find_clip(v1).unwrap().1.clone();
+    c.content = ClipContent::Media { media: short.id, kind: MediaKind::Video };
+    apply(&mut doc, EditOp::ReplaceClip { clip: c });
+    let p = doc.project();
+    let (a, b) = (&p.find_clip(v1).unwrap().1, &p.find_clip(v2).unwrap().1);
+    assert_eq!((a.start, a.duration, a.source_in), (s(0.0), s(2.0), Time::ZERO), "cut to the shorter file");
+    assert_eq!(b.start, s(4.0), "the following clip keeps its start, a gap stays");
+    // the same source again (inspector edits): timing untouched
+    let mut same = p.find_clip(v2).unwrap().1.clone();
+    same.opacity = 0.5;
+    apply(&mut doc, EditOp::ReplaceClip { clip: same });
+    let b = &doc.project().find_clip(v2).unwrap().1;
+    assert_eq!((b.start, b.duration, b.source_in), (s(4.0), s(5.0), s(2.0)));
+    doc.undo().unwrap();
+    doc.undo().unwrap();
+    assert_eq!(doc.project(), &before, "undo restores");
 }

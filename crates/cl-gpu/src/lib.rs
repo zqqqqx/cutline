@@ -13,6 +13,9 @@
 //! Without a GPU adapter (or with `CUTLINE_NO_GPU`) [`gpu`] returns `None`; callers then fall
 //! back to their `xfade` fallback. Driver errors become `Err`, never a panic.
 
+mod layer;
+pub use layer::{blend_component, layer_pipeline, texture_layout, LAYER_WGSL};
+
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 

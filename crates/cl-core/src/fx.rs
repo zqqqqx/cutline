@@ -140,6 +140,66 @@ pub struct ClipFx {
     /// Censor areas (pixelate/blur); empty = field missing in the file
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub censor: Vec<Censor>,
+    /// How the clip mixes with the layers below it; Normal = field missing in the file
+    #[serde(skip_serializing_if = "Blend::is_normal")]
+    pub blend: Blend,
+}
+
+/// Blend mode of a layer. The layer is first faded by its alpha (sprite alpha × opacity) towards the
+/// mode's neutral colour – white for Multiply/Darken, black for the others – and then mixed with
+/// the colours below per RGB channel. Preview (fixed GPU blend states) and export (FFmpeg `blend`)
+/// both compute exactly this, see [`Blend::mix`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Blend {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Add,
+    Darken,
+    Lighten,
+}
+
+impl Blend {
+    pub const ALL: [Blend; 6] = [Blend::Normal, Blend::Multiply, Blend::Screen, Blend::Add, Blend::Darken, Blend::Lighten];
+
+    pub fn is_normal(&self) -> bool {
+        *self == Blend::Normal
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Blend::Normal => "Normal",
+            Blend::Multiply => "Multiply",
+            Blend::Screen => "Screen",
+            Blend::Add => "Add~blend",
+            Blend::Darken => "Darken",
+            Blend::Lighten => "Lighten",
+        }
+    }
+
+    /// Neutral colour of the mode (0 or 1): mixing it changes nothing.
+    pub fn neutral(self) -> f32 {
+        if matches!(self, Blend::Multiply | Blend::Darken) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// Result of one channel (0…1): backdrop `d`, layer colour `s` (straight), layer alpha `a`.
+    pub fn mix(self, d: f32, s: f32, a: f32) -> f32 {
+        let t = s * a + self.neutral() * (1.0 - a);
+        match self {
+            Blend::Normal => d + (s - d) * a,
+            Blend::Multiply => d * t,
+            Blend::Screen => t + d - t * d,
+            Blend::Add => (d + t).min(1.0),
+            Blend::Darken => d.min(t),
+            Blend::Lighten => d.max(t),
+        }
+    }
 }
 
 /// Censor area: pixelates or blurs a rectangle or an ellipse. Position as a fraction
@@ -1249,6 +1309,30 @@ mod tests {
         let e = MatteEdge { feather: 3.0, shift: -7.0, invert: true }.clamped();
         assert_eq!(e, MatteEdge { feather: 1.0, shift: -1.0, invert: true });
         assert!(MatteEdge { feather: f32::NAN, shift: f32::INFINITY, invert: false }.clamped().is_identity());
+    }
+
+    /// The blend mode is stored only when set, by name; files without it load as Normal; it is part
+    /// of the look (`keep_bound` does not keep the destination's mode).
+    #[test]
+    fn blend_field_is_optional_and_travels_with_the_look() {
+        let plain: ClipFx = serde_json::from_str(r#"{"flip_h":true}"#).unwrap();
+        assert_eq!(plain.blend, Blend::Normal);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("blend"));
+        let fx = ClipFx { blend: Blend::Screen, ..Default::default() };
+        let s = serde_json::to_string(&fx).unwrap();
+        assert!(s.contains(r#""blend":"screen""#), "{s}");
+        assert_eq!(serde_json::from_str::<ClipFx>(&s).unwrap(), fx);
+        let mut look = fx.clone();
+        look.keep_bound(&ClipFx { blend: Blend::Multiply, ..Default::default() });
+        assert_eq!(look.blend, Blend::Screen);
+        // neutral colour and full alpha: the reference formula behaves as the modes are known
+        for m in Blend::ALL {
+            assert!(m.is_normal() || (m.mix(0.3, m.neutral(), 1.0) - 0.3).abs() < 1e-6, "{m:?}");
+            assert!((m.mix(0.3, 0.8, 0.0) - 0.3).abs() < 1e-6, "{m:?}");
+        }
+        assert!((Blend::Multiply.mix(0.5, 0.5, 1.0) - 0.25).abs() < 1e-6);
+        assert!((Blend::Screen.mix(0.5, 0.5, 1.0) - 0.75).abs() < 1e-6);
+        assert_eq!(Blend::Add.mix(0.7, 0.6, 1.0), 1.0);
     }
 
     /// `keep_bound` keeps exactly what the three copied keep-lists in presets.rs and

@@ -21,6 +21,40 @@
 
 **Behoben**
 
+## 0.25.0 – 2026-12-01
+
+### English
+
+**New**
+- **Blend modes.** Video, images, stickers and text can mix with the layers below them: choose Multiply, Screen, Add, Darken or Lighten under Blend mode next to Opacity; the player shows it as the export does.
+- **Volume per track.** Every video and audio track has its own volume (−60 to +12 dB) on top of the clip volume, in playback and in the export: hover the speaker in the track head and drag the slider, double-click sets 0 dB. Versions up to 0.24.0 cannot open a project saved by this version.
+
+**Improved**
+- **Color picker is one undo step.** Everything you change between opening a color picker and closing it is undone with a single Ctrl+Z.
+- **Preview speed is remembered.** The playback speed chosen in the player stays after a restart.
+
+**Fixed**
+- **Sound starts at once deep in long clips with audio effects.** Playing far into a long recording with noise reduction, compressor, EQ, reverb or a filter no longer decodes the clip from its start: the sound comes right away instead of seconds later, after the picture had already started without it.
+- **Replacing a clip leaves the others in place.** A shorter file shortens only the replaced clip and leaves a gap, also on the main track with the magnet on.
+- **No false crash report.** After a shutdown, a power loss or when Cutline was ended from outside, the next start no longer offers to send a crash report; the short notice with Export log stays.
+- **4K playback no longer waits on a silent graphics card.** If the hardware decoder delivers no picture within 4 seconds, the player switches to software decoding for that file instead of staying black.
+
+### Deutsch
+
+**Neu**
+- **Mischmodi.** Videos, Bilder, Sticker und Text können sich mit den Ebenen darunter mischen: unter Mischmodus neben der Deckkraft Multiplizieren, Negativ multiplizieren, Addieren, Abdunkeln oder Aufhellen wählen; der Player zeigt es wie der Export.
+- **Lautstärke pro Spur.** Jede Video- und Audiospur hat eine eigene Lautstärke (−60 bis +12 dB), die zur Clip-Lautstärke dazukommt, bei der Wiedergabe und im Export: mit der Maus auf den Lautsprecher im Spurkopf gehen und den Regler ziehen, Doppelklick setzt 0 dB. Versionen bis 0.24.0 können ein mit dieser Version gespeichertes Projekt nicht öffnen.
+
+**Verbessert**
+- **Farbwähler ist ein Rückgängig-Schritt.** Alles, was du zwischen Öffnen und Schließen eines Farbwählers änderst, nimmt ein einziges Strg+Z zurück.
+- **Vorschau-Tempo bleibt gespeichert.** Das im Player gewählte Wiedergabetempo bleibt nach einem Neustart erhalten.
+
+**Behoben**
+- **Ton startet sofort tief in langen Clips mit Audioeffekten.** Wiedergabe weit hinten in einer langen Aufnahme mit Rauschunterdrückung, Kompressor, Equalizer, Hall oder Filter dekodiert den Clip nicht mehr von seinem Anfang: Der Ton kommt sofort statt Sekunden später, wenn das Bild schon ohne ihn lief.
+- **Clip ersetzen lässt die anderen stehen.** Eine kürzere Datei kürzt nur den ersetzten Clip und lässt eine Lücke, auch auf der Hauptspur mit Magnet.
+- **Kein falscher Absturzbericht.** Nach dem Herunterfahren, einem Stromausfall oder wenn Cutline von außen beendet wurde, bietet der nächste Start keinen Absturzbericht mehr an; der kurze Hinweis mit Protokoll exportieren bleibt.
+- **4K-Wiedergabe wartet nicht mehr auf eine stumme Grafikkarte.** Liefert der Hardware-Decoder nach 4 Sekunden kein Bild, wechselt der Player für diese Datei auf Software-Decodierung, statt schwarz zu bleiben.
+
 ## 0.24.0 – 2026-11-30
 
 ### English

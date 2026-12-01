@@ -764,13 +764,28 @@ pub fn color_button(ui: &mut egui::Ui, rgba: &mut [u8; 4]) -> bool {
     .inner
 }
 
+fn picker_open_id() -> egui::Id {
+    egui::Id::new("color-picker-open")
+}
+
+/// Was a color picker popup open in this frame? The app folds all its changes into one undo step.
+pub fn color_picker_open(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(picker_open_id())) == Some(ctx.cumulative_pass_nr())
+}
+
 fn color_picker(ui: &mut egui::Ui, rgba: &mut [u8; 4]) -> bool {
     let mut c = Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3]);
+    // the same id egui gives the popup inside `color_edit_button_hsva`
+    let popup = ui.auto_id_with("popup");
     let r = egui::widgets::color_picker::color_edit_button_srgba(
         ui,
         &mut c,
         egui::widgets::color_picker::Alpha::OnlyBlend,
     );
+    if ui.memory(|m| m.is_popup_open(popup)) {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(picker_open_id(), pass));
+    }
     if r.changed() {
         *rgba = c.to_srgba_unmultiplied();
         return true;

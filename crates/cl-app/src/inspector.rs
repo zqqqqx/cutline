@@ -726,6 +726,18 @@ impl App {
             ("", 0, 100.0),
             kf,
         );
+        theme::row(ui, "Blend mode", |ui| {
+            egui::ComboBox::from_id_salt("clip-blend-mode")
+                .selected_text(crate::tr(c.fx.blend.name()))
+                .width((ui.available_width() - 12.0).max(60.0))
+                .show_ui(ui, |ui| {
+                    for m in Blend::ALL {
+                        if ui.selectable_value(&mut c.fx.blend, m, crate::tr(m.name())).changed() {
+                            e.commit = true;
+                        }
+                    }
+                });
+        });
         if matches!(c.content, ClipContent::Media { .. }) {
             theme::row(ui, "Flip", |ui| {
                 if theme::icon_button(ui, icon::FLIP_HORIZONTAL, "Horizontal", true, c.fx.flip_h).clicked() {

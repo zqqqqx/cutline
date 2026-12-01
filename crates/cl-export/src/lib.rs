@@ -704,7 +704,7 @@ fn build_single(p: &Project, s: &ExportSettings, fonts: FontResolver, out: &Path
 }
 
 /// Audio mix of the export (single pass): with limiter, waits for the channel check.
-const EXPORT_AUDIO: graph::AudioOpts = graph::AudioOpts { wait_probe: true, limiter: true, lead: false, shared: false, skip_bad: false };
+const EXPORT_AUDIO: graph::AudioOpts = graph::AudioOpts { wait_probe: true, limiter: true, lead: false, settle: false, shared: false, skip_bad: false };
 
 /// Pixel format of the picture before the encoder.
 fn pix_fmt(s: &ExportSettings) -> &'static str {
@@ -893,7 +893,7 @@ fn build_sections(
             runs.push(section_run(workdir.path(), &gfile, std::mem::take(&mut ctx.inputs), &ctx.graph, outs)?);
         }
         if audio {
-            let o = graph::AudioOpts { wait_probe: true, limiter: false, lead: true, shared: false, skip_bad: false };
+            let o = graph::AudioOpts { wait_probe: true, limiter: false, lead: true, settle: false, shared: false, skip_bad: false };
             let (mut inputs, mut graph, mut n) = (Vec::new(), Vec::new(), 0);
             let l = graph::audio_part(p, a, b, &mut inputs, &mut n, &mut graph, o);
             let mut outs = vec!["-map".into(), format!("[{l}]"), "-c:a".into(), "pcm_f32le".into(), "-t".into(), len.clone()];
@@ -1764,9 +1764,10 @@ pub fn spawn_audio_preview(
 
 /// Timeline audio in the range `from..to` (at most up to the project end) as f32le stereo at
 /// `rate` Hz on stdout (preview playback in windows). Only the clips touching the
-/// range are mixed. A plain clip is read from close before the range (see [`graph::lead_skip`]),
-/// not from its start: deep in a long clip the first sound otherwise waits for the whole file
-/// up to there. Clips with speed or audio processing are still computed from their start.
+/// range are mixed. A clip is read from close before the range (see [`graph::audio_skip`]), with
+/// processed audio a longer lead-in, not from its start: deep in a long clip the first sound
+/// otherwise waits for the whole file up to there. Clips with speed or filters whose state cannot
+/// be bounded are still computed from their start.
 pub fn spawn_audio_window(
     p: &Project,
     from: Time,
@@ -1843,7 +1844,7 @@ pub fn spawn_audio_window_tempo(
 /// individually ([`audio_readable`]). With very many clips (dense cutting) clips of
 /// the same file share one input so command line and startup stay small.
 fn audio_window_graph(p: &Project, from: Time, end: Time) -> Result<(Vec<String>, Vec<String>, String)> {
-    let mut o = graph::AudioOpts { wait_probe: false, limiter: true, lead: true, shared: false, skip_bad: true };
+    let mut o = graph::AudioOpts { wait_probe: false, limiter: true, lead: true, settle: true, shared: false, skip_bad: true };
     loop {
         let (mut inputs, mut graph, mut n) = (Vec::new(), Vec::new(), 0);
         let label = graph::audio_part(p, from, end, &mut inputs, &mut n, &mut graph, o);
@@ -2035,11 +2036,33 @@ mod tests {
         let mut muted = Track::new(TrackKind::Audio);
         muted.muted = true;
         muted.clips.push(clip(&snd, 10.0, 20.0));
-        p.timeline.tracks.extend([t, v, muted]);
+        // a track at −60 dB is silent like a clip at −60 dB
+        let mut quiet = Track::new(TrackKind::Audio);
+        quiet.volume_db = -60.0;
+        quiet.clips.push(clip(&snd, 10.0, 20.0));
+        p.timeline.tracks.extend([t, v, muted, quiet]);
         let ids = |a, b| audible_clips(&p, s(a), s(b)).map(|(c, _)| c.id).collect::<Vec<_>>();
         assert_eq!(ids(10.0, 30.0), vec![across_start.id, inside.id, fading_in.id, across_end.id]);
         assert_eq!(ids(0.0, 5.0), vec![before.id]);
         assert!(ids(41.0, 60.0).is_empty());
+    }
+
+    /// Clip gain = clip dB + track dB, also on every volume keyframe
+    #[test]
+    fn clip_gain_adds_the_track_volume() {
+        let mut c = Clip::new(ClipContent::Media { media: MediaId::new(), kind: MediaKind::Audio }, Time::ZERO, Time::from_secs_f64(2.0));
+        assert_eq!(graph::volume_step(&c, 0.0), None);
+        assert_eq!(graph::volume_step(&c, -12.0).as_deref(), Some("volume=-12.00dB"));
+        c.volume_db = -3.0;
+        assert_eq!(graph::volume_step(&c, -12.0).as_deref(), Some("volume=-15.00dB"));
+        assert_eq!(graph::volume_step(&c, 3.0), None, "−3 + 3 = 0 dB");
+        c.keyframes.set(Prop::Volume, Time::ZERO, -6.0);
+        c.keyframes.set(Prop::Volume, Time::from_secs_f64(1.0), 0.0);
+        let mut moved = c.clone();
+        moved.keyframes.set(Prop::Volume, Time::ZERO, -18.0);
+        moved.keyframes.set(Prop::Volume, Time::from_secs_f64(1.0), -12.0);
+        assert_eq!(graph::volume_step(&c, -12.0), graph::volume_step(&moved, 0.0));
+        assert_ne!(graph::volume_step(&c, -12.0), graph::volume_step(&c, 0.0));
     }
 
     #[test]
@@ -4654,7 +4677,18 @@ mod tests {
     fn audio_window_reads_a_long_clip_from_close_before_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("long.wav");
-        std::fs::write(&path, b"x").unwrap();
+        // a readable WAV (0.1 s of silence): the preview's readability check in the background
+        // would otherwise drop the clip from later windows
+        let data = 48000 * 4 / 10u32;
+        let mut wav = Vec::new();
+        for part in [&b"RIFF"[..], &(36 + data).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &2u16.to_le_bytes()] {
+            wav.extend_from_slice(part);
+        }
+        for part in [&48000u32.to_le_bytes()[..], &(48000u32 * 4).to_le_bytes(), &4u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &data.to_le_bytes()] {
+            wav.extend_from_slice(part);
+        }
+        wav.resize(wav.len() + data as usize, 0);
+        std::fs::write(&path, wav).unwrap();
         let s = Time::from_secs_f64;
         let m = MediaRef { id: MediaId::new(), path, kind: MediaKind::Audio, duration: s(1200.0), width: 0, height: 0, fps: None, has_audio: true, audio_streams: 1, video_codec: None, audio_codec: None, has_alpha: false };
         let mut p = Project::new("T");
@@ -4666,12 +4700,22 @@ mod tests {
         p.media.push(m);
         let ss = |p: &Project| {
             let (inputs, _, _) = audio_window_graph(p, s(900.5), s(906.5)).unwrap();
-            inputs[inputs.iter().position(|a| a == "-ss").unwrap() + 1].parse::<f64>().unwrap()
+            inputs[inputs.iter().position(|a| a == "-ss").unwrap_or_else(|| panic!("{inputs:?}")) + 1].parse::<f64>().unwrap()
         };
         // 800.5 s into the clip: 799 s skipped, source 50 + 799
         assert_eq!(ss(&p), 849.0);
-        // processing with memory is computed from the clip start
-        p.timeline.tracks[0].clips[0].audio.reverb = 0.5;
+        // processing jumps too, with a lead-in in which its filters settle: compressor 8 s
+        p.timeline.tracks[0].clips[0].audio.compress = 0.6;
+        assert_eq!(ss(&p), 50.0 + 792.0);
+        // reverb: at least its impulse response before the window
+        p.timeline.tracks[0].clips[0].audio = AudioFx { reverb: 0.5, reverb_size: 1.0, reverb_predelay: 40.0, ..Default::default() };
+        let tail = cl_fx::audio::reverb_tail(&p.timeline.tracks[0].clips[0].audio);
+        assert!(tail > 2.0 && ss(&p) <= 50.0 + 800.5 - tail - 0.04 && ss(&p) > 50.0 + 800.5 - tail - 3.0, "{tail} {}", ss(&p));
+        // a pitch shift cannot be bounded: still from the clip start, likewise a speed change
+        p.timeline.tracks[0].clips[0].audio = AudioFx { voice: Some("deep".into()), ..Default::default() };
+        assert_eq!(ss(&p), 50.0);
+        p.timeline.tracks[0].clips[0].audio = AudioFx::default();
+        p.timeline.tracks[0].clips[0].speed = 2.0;
         assert_eq!(ss(&p), 50.0);
     }
 
@@ -4721,6 +4765,42 @@ mod tests {
         c.speed = 1.0;
         c.fx.reverse = true;
         assert_eq!(graph::lead_skip(&c, s(40.7)), 0.0, "reversed");
+    }
+
+    /// Sound: lead-in per audio chain; picture-only effects don't stop the jump, speed does
+    #[test]
+    fn audio_skip_lead_follows_the_chain() {
+        let s = Time::from_secs_f64;
+        let lead = |a: AudioFx| graph::audio_lead(&a);
+        assert_eq!(lead(AudioFx::default()), Some(1.0));
+        assert_eq!(lead(AudioFx { bass: 6.0, treble: -3.0, rumble: true, hum: true, ..Default::default() }), Some(1.0), "filters without long memory");
+        assert_eq!(lead(AudioFx { filter: Some("stadium".into()), ..Default::default() }), Some(1.0), "echo ≤ 0.3 s");
+        for a in [
+            AudioFx { compress: 0.5, ..Default::default() },
+            AudioFx { denoise: 0.5, ..Default::default() },
+            AudioFx { voice_isolate: true, ..Default::default() },
+            AudioFx { normalize: true, declick: true, ..Default::default() },
+            AudioFx { filter: Some("podcast".into()), ..Default::default() },
+        ] {
+            assert_eq!(lead(a.clone()), Some(8.0), "{a:?}");
+        }
+        let room = AudioFx { reverb: 0.5, reverb_size: 1.0, reverb_predelay: 40.0, ..Default::default() };
+        let tail = cl_fx::audio::reverb_tail(&room);
+        assert!((lead(room).unwrap() - (tail + 0.04 + 1.0)).abs() < 1e-9);
+        for v in ["robot", "vibrato", "chipmunk"] {
+            assert_eq!(lead(AudioFx { voice: Some(v.into()), ..Default::default() }), None, "{v}");
+        }
+        let mut c = Clip::new(ClipContent::Media { media: MediaId::new(), kind: MediaKind::Video }, s(10.0), s(100.0));
+        c.audio.compress = 0.5;
+        assert_eq!(graph::audio_skip(&c, s(40.7), true), 22.0, "8 s lead-in, whole seconds");
+        assert_eq!(graph::audio_skip(&c, s(18.5), true), 0.0, "too close to the start");
+        assert_eq!(graph::audio_skip(&c, s(40.7), false), 0.0, "export: processed clips from their start");
+        c.audio = AudioFx::default();
+        c.fx.person = Some(PersonFx::Outline { color: [255, 255, 255], width: 8.0, transparent: false });
+        assert_eq!(graph::audio_skip(&c, s(40.7), false), 29.0, "picture-only effect");
+        assert_eq!(graph::lead_skip(&c, s(40.7)), 0.0, "the picture keeps its rule");
+        c.speed = 2.0;
+        assert_eq!(graph::audio_skip(&c, s(40.7), true), 0.0, "speed");
     }
 
     /// Picture jump hits source and project frames and whole µs.

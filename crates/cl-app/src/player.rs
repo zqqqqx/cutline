@@ -582,7 +582,8 @@ pub(crate) fn playhead_rests(before: Option<Time>, now: Time, key_held: bool) ->
 /// mask file exists yet (it appears after the edit that names it, see `App::masks_changed`)
 pub(crate) fn fx_hash_of(c: &Clip) -> u64 {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_string(&c.fx).unwrap_or_default().hash(&mut hs);
+    // the blend mode is applied when drawing: changing it keeps frames and streams
+    serde_json::to_string(&ClipFx { blend: Blend::Normal, ..c.fx.clone() }).unwrap_or_default().hash(&mut hs);
     cl_fx::matte_file(&c.fx).is_some().hash(&mut hs);
     hs.finish()
 }
@@ -3113,8 +3114,16 @@ impl App {
         let held_id = egui::Id::new("player-held-frame");
         let held_for = egui::Id::new(&self.project_path).value();
         let mut bottom = true;
+        // layer with a blend mode: its shapes since this index are redrawn with the mode once it is done
+        let mut blended: Option<(usize, Blend)> = None;
         for l in layers {
+            if let Some((from, m)) = blended.take() {
+                crate::blend::apply(content, from, m);
+            }
             let c = &l.clip;
+            if !c.fx.blend.is_normal() {
+                blended = Some((crate::blend::mark(content), c.fx.blend));
+            }
             let mut ev = c.eval_at(l.t_rel, pw, ph);
             if let Some((id, lt)) = self.gizmo.live {
                 if id == c.id {
@@ -3248,6 +3257,9 @@ impl App {
                     });
                 }
             }
+        }
+        if let Some((from, m)) = blended {
+            crate::blend::apply(content, from, m);
         }
         regions
     }
@@ -3762,6 +3774,7 @@ impl App {
                     if ui.selectable_label((speed - s).abs() < 1e-6, speed_label(s)).clicked() {
                         self.core.set_speed(s, self.core_now());
                         self.run_core();
+                        self.save_last_used();
                     }
                 }
             });

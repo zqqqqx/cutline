@@ -342,6 +342,7 @@ mod tests {
         a.fx.cutout = Some("matte.mkv".into());
         a.fx.edge.feather = 0.3;
         a.opacity = 0.8;
+        a.fx.blend = cl_core::Blend::Screen;
         let p = Preset::from_clip("Look", &a);
         assert!(p.fx.cutout.is_none());
         assert!(p.fx.edge.is_identity(), "edge stays with the clip");
@@ -360,6 +361,7 @@ mod tests {
         assert_eq!(b.fx.filter, a.fx.filter);
         assert_eq!(b.fx.adjust.brightness, 0.2);
         assert_eq!(b.opacity, 0.8);
+        assert_eq!(b.fx.blend, cl_core::Blend::Screen, "the blend mode is part of the look");
         assert_eq!(
             b.fx.cutout.as_deref(),
             Some("own.mkv"),

@@ -1,4 +1,4 @@
-//! Preview audio deep in a long clip jumps close to the window (`lead_skip`): the samples must be
+//! Preview audio deep in a long clip jumps close to the window (`audio_skip`): the samples must be
 //! the ones at that time, from an exact source (WAV), from one with decoder delay (AAC) and from a
 //! file whose audio starts after its picture.
 
@@ -123,6 +123,59 @@ fn late_starting_audio_sits_at_its_time_in_every_window_and_the_export() {
         let a = (from * 48000.0) as usize;
         let e = late_error(&x[a..a + 48000], from);
         assert!(e < 0.002, "export at {from} s: rms error {e}");
+    }
+}
+
+/// Processed audio deep in a clip jumps close to the window too (`audio_skip`), with a lead-in in which
+/// the filters settle: a tone whose level swells (so the compressor works all the time) through a
+/// compressor and through a long reverb. A window at 30 s and two windows joined at a seam (each with
+/// its own jump) match the same stretch read from the clip start. Limit as for plain clips (0.002 on a
+/// 0.25 tone, −42 dB): a filter that had not settled or a window shifted by even one sample of
+/// 440 Hz (about 0.01 rms) fails; a clean jump differs only by float rounding in the filters.
+#[test]
+fn processed_clip_window_matches_the_render_from_the_clip_start() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("swell.wav");
+    let expr = "0.25*(0.55+0.45*sin(2*PI*0.7*t))*sin(2*PI*440*t)";
+    let ok = cl_media::ffmpeg_command()
+        .unwrap()
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc={expr}|{expr}:s=48000:d=40"), "-c:a", "pcm_f32le"])
+        .arg(&src)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let m = cl_media::probe(&src).unwrap();
+    let rms = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(x, y)| (x - y) as f64 * (x - y) as f64).sum::<f64>() / a.len().max(1) as f64).sqrt();
+    let compressor = AudioFx { compress: 0.6, ..Default::default() };
+    let reverb = AudioFx { reverb: 0.5, reverb_size: 1.0, reverb_predelay: 40.0, ..Default::default() };
+    for (what, fx) in [("compressor", compressor), ("reverb", reverb)] {
+        let mut p = Project::new("t");
+        let mut t = Track::new(TrackKind::Audio);
+        let mut c = Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Audio }, Time::ZERO, Time(40_000_000));
+        c.audio = fx;
+        t.clips.push(c);
+        p.timeline.tracks.push(t);
+        p.media.push(m.clone());
+        // from the clip start: the window begins with the clip, nothing is skipped
+        let full = window(&p, 0.0, 40.0);
+        assert_eq!(full.len(), 40 * 48000, "{what}");
+        let at = |t: f64| (t * 48000.0).round() as usize;
+        let one = window(&p, 30.25, 31.25);
+        assert_eq!(one.len(), 48000, "{what}");
+        let e = rms(&one, &full[at(30.25)..at(31.25)]);
+        assert!(e < 0.002, "{what}: window at 30.25 s, rms error {e}");
+        // seam: 31.25 jumps one second further than 30.25 (other lead-in); joined they must be the
+        // same stretch, without a doubled or missing piece
+        let mut two = window(&p, 30.25, 31.25);
+        two.extend(window(&p, 31.25, 32.25));
+        let e = rms(&two, &full[at(30.25)..at(32.25)]);
+        assert!(e < 0.002, "{what}: two windows, rms error {e}");
+        let seam = rms(&two[47900..48100], &full[at(30.25) + 47900..at(30.25) + 48100]);
+        assert!(seam < 0.002, "{what}: at the seam, rms error {seam}");
     }
 }
 

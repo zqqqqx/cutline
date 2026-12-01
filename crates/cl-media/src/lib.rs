@@ -962,15 +962,29 @@ fn spawn_stream(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hw {
     Off,
-    /// Hardware from the start (without a frame: software)
+    /// Hardware from the start (ended or [`HW_TAKEOVER_MAX`] without a first frame: software)
     On,
     /// Software first (first frame faster), the hardware takes over seamlessly; only for sources
     /// that software can briefly decode alongside (otherwise it slows the hardware down)
     AfterSoftware,
 }
 
-/// Hardware stream that does not catch up within this long: give up, software only
+/// Hardware stream that does not catch up within this long (alone: has no first frame): give up,
+/// software only. A healthy hardware start takes 0.3–0.8 s longer than software (see `open_opts`).
 const HW_TAKEOVER_MAX: Duration = Duration::from_secs(4);
+
+/// Test fake of a stream's hardware path: (file, FFmpeg arguments the "hardware" process runs
+/// instead, `{size}` = frame size; software processes started for the file since)
+#[cfg(test)]
+static FAKE_HW: Mutex<Vec<(PathBuf, &'static [&'static str], u32)>> = Mutex::new(Vec::new());
+/// [`HW_TAKEOVER_MAX`] with a fake: shorter test, still far above the start of an FFmpeg under load
+#[cfg(test)]
+const FAKE_HW_LIMIT: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+fn fake_hw(path: &Path) -> Option<&'static [&'static str]> {
+    FAKE_HW.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|f| f.0 == path).map(|f| f.1)
+}
 
 /// Reads frames (`len` bytes) from `out` into a channel (`ahead` in advance); ends with the process.
 fn read_frames(mut out: std::process::ChildStdout, len: usize, ahead: usize) -> Receiver<Vec<u8>> {
@@ -1054,6 +1068,17 @@ impl FrameStream {
         let spawn = {
             let (path, graph) = (path.to_path_buf(), graph.map(str::to_string));
             move |accel: Option<&str>| -> Result<Child> {
+                #[cfg(test)]
+                if let Some(args) = fake_hw(&path) {
+                    if accel.is_some() {
+                        let size = format!("{w}x{h}");
+                        let mut cmd = command_with("ffmpeg", false)?;
+                        cmd.args(["-v", "error", "-nostdin"]).args(args.iter().map(|a| a.replace("{size}", &size)));
+                        return Ok(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?);
+                    }
+                    let mut fakes = FAKE_HW.lock().unwrap_or_else(|e| e.into_inner());
+                    fakes.iter_mut().filter(|f| f.0 == path).for_each(|f| f.2 += 1);
+                }
                 let c = spawn_stream(&path, start, (w, h), fps, graph.as_deref(), accel)?;
                 // playback: ahead of other load (see `raise_priority`)
                 raise_priority(&c);
@@ -1101,6 +1126,10 @@ impl FrameStream {
                 // frames sent, frames read from the hardware
                 let (mut n, mut hw_n) = (0u64, 0u64);
                 let opened = std::time::Instant::now();
+                #[cfg(test)]
+                let first_limit = if fake_hw(&path).is_some() { FAKE_HW_LIMIT } else { HW_TAKEOVER_MAX };
+                #[cfg(not(test))]
+                let first_limit = HW_TAKEOVER_MAX;
                 let mut fallback = false;
                 while !sh.stop.load(Ordering::Acquire) {
                     let catch = match (&sw, &hw) {
@@ -1143,6 +1172,22 @@ impl FrameStream {
                             }
                         },
                         (Some((_, s)), None) => s.recv().ok(),
+                        // hardware alone before its first frame: a starved or hung decoder would
+                        // block here for good, so after the limit software takes over
+                        (None, Some((_, h))) if n == 0 && !fallback => match h.recv_timeout(first_limit.saturating_sub(opened.elapsed())) {
+                            Ok(b) => {
+                                hw_n += 1;
+                                Some(b)
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                // alive but silent (unlike a process that ends: no frame there):
+                                // remember at once, so a reopen goes straight to software
+                                hw_failed(&path);
+                                log::warn!(target: "playback", "hardware decoder gave no frame in {:.1} s: software takes over", first_limit.as_secs_f64());
+                                None
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                        },
                         (None, Some((_, h))) => hw_next(h, &mut hw_n, n),
                         (None, None) => None,
                     };
@@ -1766,6 +1811,76 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let clip = make_clip(dir.path());
         assert!(decode_frame_opts(&clip, Time::from_secs_f64(9.0), 32, 18, None, true, None).is_err());
+        assert!(!hw_decode_failed(&clip));
+    }
+
+    /// Stream `Hw::On` of `clip` whose hardware process is the fake `args`; frames as fetched
+    /// (each at most 30 s apart, then the list ends), software processes started
+    fn fake_hw_stream(clip: &Path, args: &'static [&'static str], frames: usize) -> (Vec<Vec<u8>>, u32, Option<u64>) {
+        FAKE_HW.lock().unwrap().push((clip.to_path_buf(), args, 0));
+        let s = FrameStream::open_opts(clip, Time::ZERO, 32, 18, Rational::new(30, 1), None, Hw::On).unwrap();
+        let mut got = Vec::new();
+        'frames: while got.len() < frames {
+            // polled with a far deadline: without the fallback the silent fake blocks for good
+            let until = std::time::Instant::now() + Duration::from_secs(30);
+            while std::time::Instant::now() < until {
+                match s.try_next() {
+                    Ok(Some(f)) => {
+                        got.push(f.data);
+                        continue 'frames;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(()) => break 'frames,
+                }
+            }
+            break;
+        }
+        let from = s.hw_from();
+        drop(s);
+        let mut fakes = FAKE_HW.lock().unwrap();
+        let i = fakes.iter().position(|f| f.0 == clip).unwrap();
+        (got, fakes.remove(i).2, from)
+    }
+
+    fn red(f: &[u8]) -> bool {
+        f.chunks_exact(4).all(|p| p[0] > 200 && p[1] < 60 && p[2] < 60)
+    }
+
+    /// A hardware decoder that stays alive without a first frame: software takes over after the
+    /// limit, and the file is remembered (the next stream goes straight to software).
+    #[test]
+    fn silent_hw_stream_falls_back_to_software() {
+        if !test_tools() || hwaccel().is_none() {
+            return;
+        }
+        let _hw = HW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let clip = make_clip(dir.path());
+        // runs in real time until killed and never writes a frame
+        let (frames, sw, from) = fake_hw_stream(&clip, &["-re", "-f", "lavfi", "-i", "anullsrc", "-f", "null", "-"], 1);
+        assert_eq!(frames.len(), 1, "a software frame arrives");
+        assert!(!red(&frames[0]));
+        assert_eq!((sw, from), (1, None));
+        assert!(hw_decode_failed(&clip));
+    }
+
+    /// A hardware decoder that delivers its first frame in time keeps the stream: no software
+    /// process, also not when the next frame comes only after a pause longer than the limit.
+    #[test]
+    fn hw_stream_with_first_frame_keeps_hardware_through_a_pause() {
+        if !test_tools() || hwaccel().is_none() {
+            return;
+        }
+        let _hw = HW_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let clip = make_clip(dir.path());
+        // first frame at once, the next 3 s later (> FAKE_HW_LIMIT); FFmpeg holds each frame back
+        // until the following one, hence two frames at the start
+        const SRC: &str = "color=c=red:s={size}:r=30,select='lt(n\\,2)+gte(n\\,90)',realtime=limit=10";
+        let (frames, sw, _) = fake_hw_stream(&clip, &["-f", "lavfi", "-i", SRC, "-pix_fmt", "rgba", "-f", "rawvideo", "-"], 3);
+        assert_eq!(frames.len(), 3);
+        assert!(frames.iter().all(|f| red(f)), "both frames from the hardware process");
+        assert_eq!(sw, 0, "no software process");
         assert!(!hw_decode_failed(&clip));
     }
 

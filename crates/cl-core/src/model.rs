@@ -47,7 +47,7 @@ id_type!(MediaId);
 
 /// Raise this whenever a field is added whose loss would change the user's edit: older versions
 /// then refuse the file instead of loading it and saving it back without that field.
-pub const PROJECT_SCHEMA_VERSION: u32 = 8;
+pub const PROJECT_SCHEMA_VERSION: u32 = 9;
 
 /// Up to this version bundled content had its old (German) ids and file names: such a project is
 /// converted when it is opened (see [`crate::legacy`]) and saved in the current version from then on.
@@ -377,6 +377,9 @@ pub struct Track {
     /// Height factor in the timeline (1 = normal)
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub height: f32,
+    /// Volume of the whole track in dB (−60…+12), added to each clip's volume
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub volume_db: f32,
 }
 
 fn is_one(v: &f32) -> bool {
@@ -395,6 +398,9 @@ pub(crate) fn visit() -> bool {
 }
 
 impl Track {
+    /// Range of [`Track::volume_db`]; at the lower end the track is silent (like a clip at −60 dB)
+    pub const VOLUME_DB: std::ops::RangeInclusive<f32> = -60.0..=12.0;
+
     pub fn new(kind: TrackKind) -> Self {
         Self {
             id: TrackId::new(),
@@ -407,6 +413,7 @@ impl Track {
             name: None,
             collapsed: false,
             height: 1.0,
+            volume_db: 0.0,
         }
     }
     pub fn end(&self) -> Time {

@@ -34,6 +34,11 @@ pub enum EditOp {
         collapsed: bool,
         height: f32,
     },
+    /// Volume of a whole track in dB (clamped to [`Track::VOLUME_DB`]), added to each clip's
+    SetTrackVolume {
+        track: TrackId,
+        volume_db: f32,
+    },
     /// `track = None`: choose a fitting track automatically (video → main track).
     AddClip {
         track: Option<TrackId>,
@@ -200,6 +205,7 @@ impl EditOp {
             EditOp::AddTrack { .. } => "Add track",
             EditOp::SetTrackFlags { .. } => "Track properties",
             EditOp::SetTrackView { .. } => "Track view",
+            EditOp::SetTrackVolume { .. } => "Track volume",
             EditOp::AddClip { .. } => "Add clip",
             EditOp::RemoveClip { .. } => "Delete clip",
             EditOp::SplitClip { .. } => "Split",
@@ -276,6 +282,10 @@ impl EditOp {
                 t.collapsed = collapsed;
                 // values from outside (MCP) don't make an invisible or huge track
                 t.height = height.clamp(0.5, 3.0);
+                Ok(OpOutput::None)
+            }
+            EditOp::SetTrackVolume { track, volume_db } => {
+                track_mut(p, track)?.volume_db = volume_db.clamp(*Track::VOLUME_DB.start(), *Track::VOLUME_DB.end());
                 Ok(OpOutput::None)
             }
             EditOp::AddClip { track, clip } => add_clip(p, track, clip, None, None),
@@ -582,6 +592,7 @@ impl EditOp {
                         return Err(CoreError::MediaNotFound(*media));
                     }
                 }
+                let len = source_length(p, &clip);
                 let c = clip_mut(p, clip.id)?;
                 if c.kind() != clip.kind() {
                     return Err(CoreError::KindMismatch {
@@ -589,6 +600,11 @@ impl EditOp {
                         track: c.kind(),
                     });
                 }
+                let media_of = |c: &Clip| match c.content {
+                    ClipContent::Media { media, .. } => Some(media),
+                    _ => None,
+                };
+                let new_source = media_of(c) != media_of(&clip);
                 let (start, duration, source_in, speed) =
                     (c.start, c.duration, c.source_in, c.speed);
                 *c = clip;
@@ -596,6 +612,13 @@ impl EditOp {
                 c.duration = duration;
                 c.source_in = source_in;
                 c.speed = speed;
+                // other source (replace clip): from its start, cut to a shorter one; nothing
+                // moves, not even with the magnet – a gap stays
+                if new_source {
+                    c.source_in = Time::ZERO;
+                    clamp_to_source(c, len);
+                    c.clamp_fades();
+                }
                 c.opacity = c.opacity.clamp(0.0, 1.0);
                 c.volume_db = c.volume_db.clamp(-60.0, 20.0);
                 c.crop = c.crop.clamped();

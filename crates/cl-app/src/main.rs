@@ -4,6 +4,7 @@ mod app;
 mod applog;
 mod arrange;
 mod assets;
+mod blend;
 mod captions;
 mod audio;
 mod brand;
@@ -176,7 +177,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eframe::run_native(
         "Cutline",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, open)))),
+        Box::new(move |cc| {
+            blend::init(cc);
+            Ok(Box::new(app::App::new(cc, open)))
+        }),
     )
     .map_err(|e| {
         log::error!("Window: {e}");
