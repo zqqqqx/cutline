@@ -1748,6 +1748,7 @@ Import finished	Import abgeschlossen
 Open project	Projekt öffnen
 {} texts	{} Texte
 {} compound clips resolved	{} zusammengesetzte Clips aufgelöst
+{} clips start at the beginning of their file	{} Clips beginnen am Anfang ihrer Datei
 Not imported: {}	Nicht übernommen: {}
 {} media file not found	{} Mediendatei nicht gefunden
 {} media files not found	{} Mediendateien nicht gefunden
@@ -2052,6 +2053,7 @@ No public releases found yet	Noch keine öffentlichen Releases gefunden
 Release without checksum – installation canceled for safety	Release ohne Prüfsumme – Installation aus Sicherheitsgründen abgebrochen
 Checksum file not readable	Prüfsummendatei unlesbar
 Package is too large	Paket ist zu groß
+File is too large	Datei ist zu groß
 Checksum does not match (expected {}…, got {}…)	Prüfsumme stimmt nicht (erwartet {}…, erhalten {}…)
 Package damaged: {}	Paket beschädigt: {}
 Package is empty	Paket ist leer

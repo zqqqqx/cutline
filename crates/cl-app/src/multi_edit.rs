@@ -16,26 +16,33 @@ const OWN: &[&str] = &[
     "keyframes",
 ];
 
-/// Changed leaves from `a` to `b` (objects are walked, lists and values as a whole).
-fn diff(a: &Value, b: &Value, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Value)>) {
+/// Changed leaves from `a` to `b` (objects are walked, lists and values as a whole). `None`: the
+/// key is gone in `b` – a value set back to its default, which the JSON leaves out.
+fn diff(a: &Value, b: &Value, path: &mut Vec<String>, out: &mut Vec<(Vec<String>, Option<Value>)>) {
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => {
             for (k, vb) in y {
                 path.push(k.clone());
                 match x.get(k) {
                     Some(va) => diff(va, vb, path, out),
-                    None => out.push((path.clone(), vb.clone())),
+                    None => out.push((path.clone(), Some(vb.clone()))),
                 }
                 path.pop();
             }
+            for k in x.keys().filter(|k| !y.contains_key(*k)) {
+                path.push(k.clone());
+                out.push((path.clone(), None));
+                path.pop();
+            }
         }
-        _ if a != b => out.push((path.clone(), b.clone())),
+        _ if a != b => out.push((path.clone(), Some(b.clone()))),
         _ => {}
     }
 }
 
-/// Set the value at `path` if the parent node exists (creates nothing new).
-fn set_path(v: &mut Value, path: &[String], val: Value) -> bool {
+/// Set the value at `path` if the parent node exists (creates nothing new); `None` removes it,
+/// so reading the clip back fills in the default.
+fn set_path(v: &mut Value, path: &[String], val: Option<Value>) -> bool {
     let Some((last, parents)) = path.split_last() else {
         return false;
     };
@@ -46,25 +53,22 @@ fn set_path(v: &mut Value, path: &[String], val: Value) -> bool {
             None => return false,
         }
     }
-    match cur.as_object_mut() {
-        Some(o) => {
+    match (cur.as_object_mut(), val) {
+        (Some(o), Some(val)) => {
             o.insert(last.clone(), val);
             true
         }
-        None => false,
+        (Some(o), None) => o.remove(last).is_some(),
+        (None, _) => false,
     }
 }
 
-/// Clip as JSON, also with an empty crop (otherwise missing from the file, so it could neither
-/// be compared nor carried over).
+/// Clip as JSON, also with an empty crop (otherwise missing from the file, so a single crop edge
+/// could not be carried over to a clip without crop).
 fn to_value(c: &Clip) -> serde_json::Result<Value> {
     let mut v = serde_json::to_value(c)?;
     if let Some(o) = v.as_object_mut() {
         o.entry("crop").or_insert(serde_json::to_value(Crop::default())?);
-        // likewise the blend mode Normal (back to Normal must carry over too)
-        if let Some(fx) = o.get_mut("fx").and_then(|f| f.as_object_mut()) {
-            fx.entry("blend").or_insert(serde_json::to_value(Blend::Normal)?);
-        }
     }
     Ok(v)
 }
@@ -197,6 +201,46 @@ mod tests {
         let ops = propagate(&p, &e, &a, &[a.id, b.id]);
         let [EditOp::ReplaceClip { clip }] = &ops[..] else { panic!("{ops:?}") };
         assert_eq!(clip.fx.blend, Blend::Normal);
+    }
+
+    /// Values set back to their default drop out of the JSON; they go to the other clips too
+    /// (bug: reverb 0, channels "Auto", karaoke off stayed on the others), and fields the user
+    /// did not touch stay as they are on each clip.
+    #[test]
+    fn back_to_default_goes_to_all_selected_clips() {
+        let mut p = Project::new("t");
+        let karaoke = Some(Karaoke { color: [255, 0, 0, 255], fill: true, words: Vec::new() });
+        let mk = |at: f64, volume: f32| {
+            let mut c = Clip::new(ClipContent::Text(TextStyle { text: "a".into(), karaoke: karaoke.clone(), ..Default::default() }), Time::from_secs_f64(at), Time::from_secs_f64(1.0));
+            c.audio.reverb = 0.4;
+            c.audio.reverb_size = 0.8;
+            c.audio.channels = Some(Channels::Mono);
+            c.volume_db = volume;
+            c
+        };
+        let (a, b) = (mk(0.0, 0.0), mk(2.0, -6.0));
+        let mut t = Track::new(TrackKind::Text);
+        t.clips = vec![a.clone(), b.clone()];
+        p.timeline.tracks.push(t);
+        let other = |e: &Clip| match &propagate(&p, &a, e, &[a.id, b.id])[..] {
+            [EditOp::ReplaceClip { clip }] => clip.clone(),
+            o => panic!("{o:?}"),
+        };
+        let mut e = a.clone();
+        e.audio.reverb = 0.0;
+        let c = other(&e);
+        assert_eq!((c.audio.reverb, c.audio.reverb_size, c.audio.channels), (0.0, 0.8, Some(Channels::Mono)));
+        let mut e = a.clone();
+        e.audio.channels = None;
+        let c = other(&e);
+        assert_eq!((c.audio.reverb, c.audio.channels), (0.4, None));
+        let mut e = a.clone();
+        if let ClipContent::Text(s) = &mut e.content {
+            s.karaoke = None;
+        }
+        let c = other(&e);
+        assert!(matches!(&c.content, ClipContent::Text(s) if s.karaoke.is_none()), "{c:?}");
+        assert_eq!((c.volume_db, c.audio.reverb), (-6.0, 0.4), "untouched fields stay");
     }
 
     /// Colored parts go to clips with the same text only (also when they are taken away); a

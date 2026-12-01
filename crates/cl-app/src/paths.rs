@@ -14,6 +14,41 @@ pub fn write_atomic(p: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
     std::fs::rename(&tmp, p)
 }
 
+/// Like [`write_atomic`] for keys and tokens: on Unix the file is owner-only (0600) from its
+/// creation on, never readable by others in between. On Windows the user profile's ACL already
+/// keeps the data folder to its owner.
+pub fn write_private(p: &Path, data: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let mut tmp = p.as_os_str().to_owned();
+    tmp.push(format!(".{}.tmp", std::process::id()));
+    // a leftover temporary file would keep its old mode
+    let _ = std::fs::remove_file(&tmp);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
+    f.write_all(data.as_ref())?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, p)
+}
+
+#[cfg(unix)]
+#[test]
+fn write_private_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("stock.json");
+    // an older file readable by everyone, and a leftover temporary file
+    std::fs::write(&p, "old").unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(dir.path().join(format!("stock.json.{}.tmp", std::process::id())), "x").unwrap();
+    write_private(&p, "{}").unwrap();
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), "{}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
 #[test]
 fn write_atomic_replaces_and_leaves_no_tmp() {
     let dir = tempfile::tempdir().unwrap();

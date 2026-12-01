@@ -33,6 +33,8 @@ pub struct Report {
     pub failed: Vec<PathBuf>,
     /// Resolved compound clips (nested drafts)
     pub nested: usize,
+    /// Clips whose source time lay before the start of their file (set to the start)
+    pub adjusted: usize,
 }
 
 impl Report {
@@ -235,6 +237,8 @@ pub fn import(path: &Path) -> Result<(Project, Report)> {
 /// Like [`import`], with progress and cancel (for the background thread).
 pub fn import_with(path: &Path, progress: &Progress) -> Result<(Project, Report)> {
     let (mut p, rep) = import_any(path, progress)?;
+    // the checks a project read from disk gets (an import is opened from memory)
+    p.sanitize();
     keep_gaps(&mut p);
     Ok((p, rep))
 }

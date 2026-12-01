@@ -21,6 +21,30 @@
 
 **Behoben**
 
+## 0.25.1 – 2026-12-01
+
+### English
+
+**Fixed**
+- **Exact colors in the export.** Exported videos came out about three levels darker and browner than the original and the player; now the colors match, and putting the picture together is a bit faster.
+- **HDR phone videos keep their look.** HDR videos (HLG and PQ, as iPhones and many Android phones record by default) looked dim and pale in the player, the proxies and the export; they are now converted to normal video colors. Proxies of such videos are built once more.
+- **Final Cut Pro projects with camera footage.** Clips from files with timecode (most cameras and iPhones) played the wrong part of the file or stayed black after an FCPXML import; they now show the right part. A clip inside a compound clip no longer turns up a second time on its own track, and synchronized and multicam clips are named in the import report.
+- **Back to default on several clips.** With several clips selected, setting reverb to 0, channels to Auto or turning karaoke off changed only the shown clip; now it reaches all selected clips, and values you did not touch stay as they are.
+- **Paste into another project.** Clips copied in one project and pasted into another failed with "media not found" and left the clip under the playhead split; now their media come along, and a paste that fails changes nothing.
+- **Broken import files.** Damaged FCPXML files (size 0, absurd frame rates or times, extremely deep nesting) give a valid project or a clear error instead of a broken project or a crash.
+- **Safer stock downloads.** Freesound and Pexels files get a clean file name and stop at 2 GB, and the API keys file is readable only by you on macOS and Linux.
+
+### Deutsch
+
+**Behoben**
+- **Genaue Farben im Export.** Exportierte Videos waren etwa drei Stufen dunkler und bräunlicher als das Original und der Player; jetzt stimmen die Farben, und das Zusammensetzen des Bildes ist etwas schneller.
+- **HDR-Handyvideos behalten ihren Look.** HDR-Videos (HLG und PQ, wie iPhones und viele Android-Handys sie standardmäßig aufnehmen) wirkten im Player, in den Proxys und im Export matt und blass; sie werden jetzt in normale Videofarben umgerechnet. Proxys solcher Videos werden einmal neu erstellt.
+- **Final-Cut-Pro-Projekte mit Kameraaufnahmen.** Clips aus Dateien mit Timecode (die meisten Kameras und iPhones) zeigten nach einem FCPXML-Import die falsche Stelle der Datei oder blieben schwarz; jetzt zeigen sie die richtige Stelle. Ein Clip in einem zusammengesetzten Clip erscheint nicht mehr ein zweites Mal auf einer eigenen Spur, und synchronisierte und Multicam-Clips stehen im Import-Bericht.
+- **Zurück auf Standard bei mehreren Clips.** Bei mehreren ausgewählten Clips änderten Hall auf 0, Kanäle auf Automatisch oder Karaoke aus nur den angezeigten Clip; jetzt gilt es für alle ausgewählten Clips, und Werte, die du nicht angefasst hast, bleiben, wie sie sind.
+- **Einfügen in ein anderes Projekt.** In einem Projekt kopierte Clips scheiterten beim Einfügen in ein anderes mit „Medium nicht gefunden“ und ließen den Clip unter dem Abspielkopf geteilt zurück; jetzt kommen ihre Medien mit, und ein Einfügen, das scheitert, ändert nichts.
+- **Kaputte Importdateien.** Beschädigte FCPXML-Dateien (Größe 0, unsinnige Bildraten oder Zeiten, extrem tiefe Verschachtelung) ergeben ein gültiges Projekt oder eine klare Fehlermeldung statt eines kaputten Projekts oder eines Absturzes.
+- **Sicherere Stock-Downloads.** Freesound- und Pexels-Dateien bekommen einen sauberen Dateinamen und stoppen bei 2 GB, und die Datei mit den API-Schlüsseln ist unter macOS und Linux nur für dich lesbar.
+
 ## 0.25.0 – 2026-12-01
 
 ### English

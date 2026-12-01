@@ -49,6 +49,11 @@ fn media_hash(m: &MediaRef) -> u64 {
     m.path.hash(&mut h);
     meta.as_ref().map(|m| m.len()).hash(&mut h);
     meta.and_then(|m| m.modified().ok()).hash(&mut h);
+    // HDR sources: proxies are built tone-mapped since 0.25.1; a new name so older ones (HDR values
+    // read as SDR) are not used again. SDR names stay as they were.
+    if cl_media::sdr_filter(&m.path).is_some() {
+        "sdr".hash(&mut h);
+    }
     h.finish()
 }
 
@@ -234,8 +239,10 @@ fn part_args(src: &Path, st: f64, pt: &Parting, k: u32, height: u32, gop: u32, e
     // read from the keyframe a bit before the start: the frame at the start can lie before it
     a.extend(["-noaccurate_seek".into(), "-ss".into(), format!("{:.6}", (s - 0.5).max(0.0)), "-copyts".into(), "-i".into()]);
     a.push(src.to_string_lossy().into_owned());
+    // HDR source: tone-mapped once here, the proxy is SDR BT.709 like the preview of the original
+    let sdr = cl_media::sdr_filter(src).map_or(String::new(), |c| format!("{c},"));
     let vf = format!(
-        "fps={}/{}:start_time={:.6},setpts=PTS-STARTPTS,scale=-2:{height}:flags=bicubic,format=yuv420p",
+        "{sdr}fps={}/{}:start_time={:.6},setpts=PTS-STARTPTS,scale=-2:{height}:flags=bicubic,format=yuv420p",
         pt.fps.num,
         pt.fps.den,
         st + s
@@ -2032,6 +2039,40 @@ mod tests {
         let e = registry().remove(&m.path).unwrap();
         assert!(e.complete && e.file.as_ref() == Some(&out2) && !e.needs(0.0));
         assert!(!parts::tmp_of(&out2).exists());
+    }
+
+    /// Bug: the proxy of an HDR (HLG) video kept the HDR values without their tags, so it played dim
+    /// and pale. Now it is tone-mapped like the original's preview, under a new name (an older proxy
+    /// of the same file is not taken).
+    #[test]
+    fn hdr_source_gets_a_tone_mapped_proxy_under_a_new_name() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("hlg.mp4");
+        assert!(cl_media::ffmpeg_command()
+            .unwrap()
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x956C4F:s=640x360:r=30:d=1,format=rgb24"])
+            .args(["-vf", "format=gbrpf32le,zscale=tin=bt709:pin=bt709:min=gbr:rin=full:t=arib-std-b67:p=bt2020:m=2020_ncl:r=tv,format=yuv420p10le"])
+            .args(["-c:v", "libx265", "-x265-params", "log-level=error:crf=4", "-color_trc", "arib-std-b67", "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_range", "tv"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success());
+        let m = cl_media::probe(&src).unwrap();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        m.path.hash(&mut h);
+        let meta = std::fs::metadata(&m.path).ok();
+        meta.as_ref().map(|x| x.len()).hash(&mut h);
+        meta.and_then(|x| x.modified().ok()).hash(&mut h);
+        assert_ne!(media_hash(&m), h.finish(), "an HDR source must not reuse the name of its old proxies");
+        let out = d.path().join("p.mp4");
+        let spec = proxy_spec(&m, 180, Rational::new(30, 1));
+        build_with(&m, &out, &spec, Encoder::Software, None, &|_| {}, &AtomicBool::new(false)).unwrap();
+        let f = cl_media::decode_frame(&out, Time::from_secs_f64(0.5), 32, 18).unwrap();
+        let px = &f.data[(9 * 32 + 16) * 4..][..3];
+        assert!(px.iter().zip([149u8, 108, 79]).all(|(a, b)| a.abs_diff(b) <= 4), "{px:?}");
     }
 
     /// Cancel during the pause too: no half file is left behind.

@@ -152,6 +152,13 @@ impl Project {
         }
         // saved again by this version, the file may get fields an older one would drop
         p.schema_version = PROJECT_SCHEMA_VERSION;
+        p.sanitize();
+        Ok(p)
+    }
+
+    /// Brings broken values (hand edits, foreign tools, imports) to valid ones; valid ones stay.
+    pub fn sanitize(&mut self) {
+        let p = self;
         for t in &mut p.timeline.tracks {
             // hand edits: into the range of `EditOp::SetTrackVolume` (+1000 dB crashed the AAC encoder)
             t.volume_db = t.volume_db.clamp(*Track::VOLUME_DB.start(), *Track::VOLUME_DB.end());
@@ -159,7 +166,6 @@ impl Project {
             // the ops rely on clips sorted by start (binary search for free room)
             t.clips.sort_by_key(|c| c.start);
         }
-        // bring broken values (hand edits, foreign tools) to valid ones; valid ones stay
         if !p.settings.valid() {
             let s = &mut p.settings;
             s.width = s.width.clamp(16, 16384);
@@ -168,7 +174,6 @@ impl Project {
                 s.fps = Rational::new(30, 1);
             }
         }
-        Ok(p)
     }
 }
 

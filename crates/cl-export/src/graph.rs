@@ -75,6 +75,12 @@ pub(crate) fn window_frames(off: f64, d: f64, fps: f64) -> (usize, usize) {
     (i0, last - i0 + 1)
 }
 
+/// Overlay format of the composite: RGB. Without it `overlay` mixes in YUV 4:2:0 with the untagged
+/// BT.601 matrix, and the step to BT.709 at the end made every export about 3 levels darker.
+fn over(ctx: &Ctx) -> &'static str {
+    if ctx.alpha { ":format=auto" } else { ":format=rgb" }
+}
+
 impl Ctx<'_> {
     fn input(&mut self, args: Vec<String>) -> usize {
         self.inputs.extend(args);
@@ -412,13 +418,16 @@ fn media_sprite(ctx: &mut Ctx, c: &Clip, m: &MediaRef, image: bool, skip: f64) -
     } else if anim.is_some() {
         pre.push(format!("tpad=stop_mode=clone:stop_duration={}", f(dur + 0.1)));
     }
-    pre.push(format!("scale={bw}:{bh}:flags=bicubic"));
+    // `full_chroma_int`: resizing and turning YUV into RGB in one step lost 2–3 levels without it
+    pre.push(format!("scale={bw}:{bh}:flags=bicubic+full_chroma_int"));
     // one frame more than the clip: `trim` rounds to whole frames, `place` may need ceil(dur·fps)
     // frames; the extra one is never shown
     let keep = dur + 1.0 / fps_value(&ctx.fps);
     pre.push(if skip > 0.0 { format!("trim=end={}", f(keep)) } else { format!("trim=duration={}", f(keep)) });
     let pl = ctx.label("pre");
-    ctx.graph.push(format!("[{i}:v]{}[{pl}]", pre.join(",")));
+    // HDR (HLG/PQ) to SDR BT.709 first, as the preview does; not part of `pre`, which the mask reuses
+    let sdr = if image { None } else { cl_media::sdr_filter(&m.path) }.map_or(String::new(), |c| format!("{c},"));
+    ctx.graph.push(format!("[{i}:v]{sdr}{}[{pl}]", pre.join(",")));
     // copy the LUT into the work folder (no path escapes in the graph)
     let lut = match &c.fx.lut {
         Some(l) if Path::new(l).is_file() => {
@@ -1014,7 +1023,7 @@ fn blend_place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, m:
     }
     ctx.graph.push(format!(
         "[{under}][{win}]overlay=eof_action=pass{}:enable='between(t,{},{})'[{out}]",
-        if ctx.alpha { ":format=auto" } else { "" },
+        over(ctx),
         f((n0m as f64 - 0.5) * fd),
         f((n1 as f64 - 0.5) * fd)
     ));
@@ -1071,7 +1080,7 @@ fn effect_layer(ctx: &mut Ctx, cur: &str, c: &Clip, r: &FxRef, filter: bool) -> 
         has_alpha: ctx.alpha,
     };
     ctx.graph.extend(fx_graph(&fx, src, &opts, &bw, &fo, &uniq));
-    let fmt = if ctx.alpha { ":format=auto" } else { "" };
+    let fmt = over(ctx);
     let (pre, top, out) = (ctx.label("ep"), ctx.label("et"), ctx.label("base"));
     // effect time ran from `s0 - t0`: from 0 again for the overlay
     let rebase = if into > 0.0 { "setpts=PTS-STARTPTS," } else { "" };
@@ -1198,7 +1207,7 @@ fn group_layer(ctx: &mut Ctx, p: &Project, group: &[&Clip], k: usize) -> Result<
         let y = sp.y.replace("TT", "t");
         let layer = ctx.label("ly");
         ctx.graph.push(format!(
-            "[{canvas}][{}]overlay=x='(W-w)/2+{x}':y='(H-h)/2+{y}':eval=frame:eof_action=pass,tpad=start_mode=clone:start_duration={}:stop_mode=clone:stop_duration={},fps={},format=gbrap[{layer}]",
+            "[{canvas}][{}]overlay=x='(W-w)/2+{x}':y='(H-h)/2+{y}':eval=frame:eof_action=pass:format=rgb,tpad=start_mode=clone:start_duration={}:stop_mode=clone:stop_duration={},fps={},format=gbrap[{layer}]",
             sp.label,
             f(d_prev / 2.0),
             f(d_next / 2.0),
@@ -1314,7 +1323,7 @@ fn shader_pass(
     sub.graph.push(format!("[{lb}]tpad=stop_mode=clone:stop_duration=1,setpts=PTS-STARTPTS[pb]"));
     sub.graph.push("[pa][pb]hstack=inputs=2:shortest=1,format=rgba[pout]".into());
     let graph_file = format!("shader_{idx}.txt");
-    std::fs::write(ctx.workdir.join(&graph_file), sub.graph.join(";\n"))?;
+    std::fs::write(ctx.workdir.join(&graph_file), crate::graph_text(&sub.graph))?;
     let fps = fps_value(&ctx.fps);
     let progress = (0..n)
         .map(|j| ((((i0 + j) as f64 / fps) - off) / d).clamp(0.0, 1.0) as f32)
@@ -1429,7 +1438,7 @@ pub(crate) fn video_part(ctx: &mut Ctx, p: &Project, end: Time, dur: Time) -> Re
             // shortcut: a transition group blends with its first clip's mode (the preview uses each clip's own
             // mode outside the blended window); per-clip modes inside a group if someone mixes them
             cur = match group[0].fx.blend {
-                Blend::Normal => place(ctx, &cur, &sp, g_start, g_end, if ctx.alpha { ":format=auto" } else { "" }),
+                Blend::Normal => place(ctx, &cur, &sp, g_start, g_end, over(ctx)),
                 m => blend_place(ctx, &cur, &sp, g_start, g_end, m),
             };
         }

@@ -163,6 +163,7 @@ struct ProbeStream {
     r_frame_rate: Option<String>,
     duration: Option<String>,
     nb_frames: Option<String>,
+    color_transfer: Option<String>,
     #[serde(default)]
     disposition: Disposition,
     #[serde(default)]
@@ -288,6 +289,9 @@ pub fn probe(path: &Path) -> Result<MediaRef> {
     if (rotation.round() as i64).rem_euclid(180) == 90 {
         std::mem::swap(&mut width, &mut height);
     }
+    if kind == MediaKind::Video {
+        hdr_cache().insert(file_key(path), hdr_of(video.and_then(|v| v.color_transfer.as_deref())));
+    }
 
     Ok(MediaRef {
         id: MediaId::new(),
@@ -307,6 +311,117 @@ pub fn probe(path: &Path) -> Result<MediaRef> {
         audio_codec: audio.and_then(|a| a.codec_name.clone()),
         has_alpha: kind == MediaKind::Video && video.is_some_and(|v| remember_alpha(path, v)),
     })
+}
+
+/// High dynamic range of a video (phone footage in BT.2020): HLG or PQ transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hdr {
+    Hlg,
+    Pq,
+}
+
+fn hdr_of(transfer: Option<&str>) -> Option<Hdr> {
+    match transfer?.trim() {
+        "arib-std-b67" => Some(Hdr::Hlg),
+        "smpte2084" => Some(Hdr::Pq),
+        _ => None,
+    }
+}
+
+/// A file in one version: path, size, change time (a replaced file is probed again).
+type FileKey = (PathBuf, u64, Option<std::time::SystemTime>);
+
+fn file_key(path: &Path) -> FileKey {
+    let m = std::fs::metadata(path).ok();
+    (path.to_path_buf(), m.as_ref().map_or(0, |m| m.len()), m.and_then(|m| m.modified().ok()))
+}
+
+fn hdr_cache() -> std::sync::MutexGuard<'static, std::collections::HashMap<FileKey, Option<Hdr>>> {
+    static C: OnceLock<Mutex<std::collections::HashMap<FileKey, Option<Hdr>>>> = OnceLock::new();
+    C.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// HDR transfer of the first video stream of `path`: filled by [`probe`], otherwise one short
+/// FFprobe per file version. Not stored in the project. Images and URLs: none.
+pub fn hdr(path: &Path) -> Option<Hdr> {
+    let image = path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTENSIONS.iter().any(|x| e.eq_ignore_ascii_case(x)));
+    if image || is_url(path) {
+        return None;
+    }
+    let key = file_key(path);
+    if let Some(h) = hdr_cache().get(&key) {
+        return *h;
+    }
+    let h = command("ffprobe")
+        .ok()
+        .and_then(|mut c| {
+            c.args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "default=nw=1:nk=1"])
+                .arg(path)
+                .stdin(Stdio::null())
+                .output()
+                .ok()
+        })
+        .and_then(|o| hdr_of(Some(&String::from_utf8_lossy(&o.stdout))));
+    hdr_cache().insert(key, h);
+    h
+}
+
+/// HLG to SDR BT.709: HLG is built to be shown as SDR, a plain transfer and gamut conversion keeps
+/// the look (colours inside SDR stay exact, brighter highlights clip).
+const HLG_TO_SDR: &str = "zscale=t=bt709:p=bt709:m=bt709:r=tv,format=yuv420p10le";
+/// PQ to SDR BT.709: linear light with reference white at 203 cd/m² (BT.2408), highlights rolled
+/// off by `mobius` above 70 % so SDR colours stay as they are.
+const PQ_TO_SDR: &str = "zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:param=0.7:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p10le";
+
+/// Filters this FFmpeg has (`-filters`), asked once.
+fn has_filter(name: &str) -> bool {
+    static LIST: OnceLock<String> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        command("ffmpeg")
+            .and_then(|mut c| Ok(c.args(["-hide_banner", "-filters"]).stdin(Stdio::null()).output()?))
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    });
+    list.lines().any(|l| l.split_whitespace().nth(1) == Some(name))
+}
+
+/// Filter chain that turns the picture of an HDR video into SDR BT.709 (first thing after decoding;
+/// export, preview and proxies use the same). `None` for SDR, and when this FFmpeg lacks `zscale`
+/// or `tonemap` (one log line; the picture then stays as before).
+pub fn sdr_filter(path: &Path) -> Option<&'static str> {
+    let chain = match hdr(path)? {
+        Hdr::Hlg => HLG_TO_SDR,
+        Hdr::Pq => PQ_TO_SDR,
+    };
+    static OK: OnceLock<bool> = OnceLock::new();
+    let ok = *OK.get_or_init(|| {
+        let ok = has_filter("zscale") && has_filter("tonemap");
+        if !ok {
+            log::warn!(target: "media", "FFmpeg lacks zscale/tonemap: HDR videos are shown without conversion");
+        }
+        ok
+    });
+    ok.then_some(chain)
+}
+
+/// `graph` (input `[0:v]`) with `chain` applied to the decoded picture first.
+pub fn with_source_filter(graph: &str, chain: &str) -> String {
+    let n = graph.matches("[0:v]").count();
+    if n == 0 {
+        return graph.to_string();
+    }
+    let labels: Vec<String> = (0..n).map(|k| format!("[sdr{k}]")).collect();
+    let mut out = if n == 1 { format!("[0:v]{chain}{}", labels[0]) } else { format!("[0:v]{chain},split={n}{}", labels.concat()) };
+    out.push(';');
+    let mut rest = graph;
+    for l in &labels {
+        let (a, b) = rest.split_once("[0:v]").expect("counted");
+        out.push_str(a);
+        out.push_str(l);
+        rest = b;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Does the stream carry alpha? A pixel format with an alpha plane (palette transparency is not
@@ -559,6 +674,12 @@ pub fn seek_args(secs: f64) -> Vec<String> {
     vec!["-ss".into(), format!("{secs:.6}")]
 }
 
+/// Size and RGBA of a plain decode. `full_chroma_int`: without it YUV → RGB lost up to 2 levels
+/// (green), so the preview differed from the export.
+fn plain_scale(w: u32, h: u32) -> String {
+    format!("scale={w}:{h}:flags=bilinear+full_chroma_int,format=rgba")
+}
+
 #[cfg(test)]
 thread_local! {
     /// FFmpeg processes started by `decode_raw` in this thread (tests)
@@ -596,9 +717,11 @@ fn decode_raw(
     }
     cmd.args(decoder_args(path));
     cmd.args(seek_args(at.as_secs_f64())).arg("-i").arg(path);
-    match graph {
-        Some(g) => graph_arg(&mut cmd, g)?.args(["-map", "[out]"]),
-        None => cmd.args(["-vf", &format!("scale={w}:{h}:flags=bilinear,format=rgba")]),
+    let sdr = sdr_filter(path);
+    match (graph, sdr) {
+        (Some(g), Some(c)) => graph_arg(&mut cmd, &with_source_filter(g, c))?.args(["-map", "[out]"]),
+        (Some(g), None) => graph_arg(&mut cmd, g)?.args(["-map", "[out]"]),
+        (None, _) => cmd.args(["-vf", &format!("{}{}", sdr.map_or(String::new(), |c| format!("{c},")), plain_scale(w, h))]),
     };
     // every decoded frame once: after `setpts` in a graph FFmpeg 7 forgets the frame rate, takes 25/s and
     // drops frames of a window run (frame k was no longer the k-th after `at`)
@@ -950,11 +1073,13 @@ fn spawn_stream(
         .arg("-i")
         .arg(path)
         .args(["-an", "-sn"]);
-    match graph {
-        Some(g) => graph_arg(&mut cmd, g)?.args(["-map", "[out]"]),
-        None => cmd.args([
+    let sdr = sdr_filter(path);
+    match (graph, sdr) {
+        (Some(g), Some(c)) => graph_arg(&mut cmd, &with_source_filter(g, c))?.args(["-map", "[out]"]),
+        (Some(g), None) => graph_arg(&mut cmd, g)?.args(["-map", "[out]"]),
+        (None, _) => cmd.args([
             "-vf",
-            &format!("fps={}/{},scale={w}:{h}:flags=bilinear,format=rgba", fps.num, fps.den),
+            &format!("{}fps={}/{},{}", sdr.map_or(String::new(), |c| format!("{c},")), fps.num, fps.den, plain_scale(w, h)),
         ]),
     };
     // pass frames through unchanged (the `fps` in the graph already delivers the grid). Not `-r`:
@@ -1585,6 +1710,66 @@ mod tests {
             assert_eq!((m.width, m.height), (180, 320), "{deg}°");
         }
         assert_eq!((probe(&src).unwrap().width, probe(&src).unwrap().height), (320, 180));
+    }
+
+    #[test]
+    fn source_filter_goes_before_every_use_of_the_input() {
+        assert_eq!(with_source_filter("[0:v]eq[out]", "c"), "[0:v]c[sdr0];[sdr0]eq[out]");
+        assert_eq!(with_source_filter("[0:v]split[a][b];[0:v]x[c]", "c"), "[0:v]c,split=2[sdr0][sdr1];[sdr0]split[a][b];[sdr1]x[c]");
+        assert_eq!(with_source_filter("color=red[out]", "c"), "color=red[out]");
+    }
+
+    /// Bug: HDR phone videos (HLG, PQ in BT.2020) were shown and exported as if they were SDR: dim
+    /// and pale ((149, 106, 79) came back as (89, 70, 54)). Colour patches made HDR come back as the
+    /// SDR colour, in the plain decode, through a graph and from a hardware decoder if there is one.
+    /// The plain decode of SDR video is exact too (it lost 2 levels of green before).
+    #[test]
+    fn hdr_videos_decode_as_their_sdr_colours() {
+        if !test_tools() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let want = [[200u8, 60, 40], [40, 180, 90], [149, 108, 79], [40, 40, 40]];
+        let mut src = "color=c=black:s=256x64:r=30:d=1,format=rgb24".to_string();
+        for (i, [r, g, b]) in want.iter().enumerate() {
+            src += &format!(",drawbox=x={}:y=0:w=64:h=64:color=0x{r:02x}{g:02x}{b:02x}:t=fill", i * 64);
+        }
+        let make = |t: &str, npl: &str| format!("format=gbrpf32le,zscale=tin=bt709:pin=bt709:min=gbr:rin=full:npl={npl}:t={t}:p=bt2020:m=2020_ncl:r=tv,format=yuv420p10le");
+        let x265 = ["-c:v", "libx265", "-x265-params", "lossless=1:log-level=error", "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_range", "tv"];
+        let cases = [
+            ("hlg.mp4", make("arib-std-b67", "100"), Some(Hdr::Hlg), &x265[..], Some("arib-std-b67")),
+            ("pq.mp4", make("smpte2084", "203"), Some(Hdr::Pq), &x265[..], Some("smpte2084")),
+            ("sdr.mp4", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv".into(), None, &["-c:v", "libx264", "-qp", "0"][..], None),
+        ];
+        let mut bad = Vec::new();
+        for (name, vf, kind, enc, trc) in cases {
+            let f = dir.path().join(name);
+            let mut c = command("ffmpeg").unwrap();
+            c.args(["-v", "error", "-y", "-f", "lavfi", "-i", &src, "-vf", &vf]).args(enc);
+            if let Some(t) = trc {
+                c.args(["-color_trc", t]);
+            }
+            assert!(c.arg(&f).status().unwrap().success(), "{name}");
+            assert_eq!(hdr(&f), kind, "{name}");
+            let graph = "[0:v]scale=256:64:flags=bilinear+full_chroma_int,format=rgba[out]";
+            let mut frames = vec![("plain", decode_frame(&f, Time::ZERO, 256, 64).unwrap()), ("graph", decode_frame_fx(&f, Time::ZERO, 256, 64, Some(graph)).unwrap())];
+            if let Some(a) = hwaccel() {
+                if let Ok((fr, _)) = decode_once(&f, Time::ZERO, 256, 64, None, Some(a), None) {
+                    frames.push(("hardware", fr));
+                }
+            }
+            for (how, fr) in frames {
+                for (i, w) in want.iter().enumerate() {
+                    let p = ((32 * 256 + i * 64 + 32) * 4) as usize;
+                    let err = (0..3).map(|k| (fr.data[p + k] as i32 - w[k] as i32).abs()).max().unwrap();
+                    // PQ: the roll-off lifts a dark channel of a saturated colour by up to 3
+                    if err > 3 {
+                        bad.push(format!("{name} {how}: patch {i} {:?} instead of {w:?}", &fr.data[p..p + 3]));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// A JPEG or TGA still on the timeline stayed black, without tile and thumbnail: FFmpeg reads

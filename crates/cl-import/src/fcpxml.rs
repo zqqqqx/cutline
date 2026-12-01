@@ -15,8 +15,9 @@ pub fn parse_time(s: &str) -> f64 {
         Some((n, d)) => n.parse::<f64>().unwrap_or(0.0) / d.parse::<f64>().unwrap_or(1.0).max(1e-9),
         None => s.parse().unwrap_or(0.0),
     };
-    // "NaN", "inf", "1e999" from broken files
-    if v.is_finite() { v } else { 0.0 }
+    // "NaN", "inf", "1e999" from broken files; nothing beyond Time::LIMIT (as in the core)
+    let max = Time::LIMIT.as_secs_f64();
+    if v.is_finite() { v.clamp(-max, max) } else { 0.0 }
 }
 
 fn hex_byte(h: &[u8]) -> Option<u8> {
@@ -80,8 +81,32 @@ pub fn convert(text: &str, name: &str, dir: &Path) -> Result<(Project, Report)> 
     convert_with(text, name, dir, &crate::Progress::default())
 }
 
+/// Deeper than `max` elements? The XML parser recurses per level: 3,000 levels overflowed the
+/// stack. Counted on the raw text; shortcut: a `<` or `/>` inside comments or attribute values
+/// miscounts, harmless for a limit far above real files (FCPXML nests a few dozen levels).
+fn too_deep(text: &str, max: usize) -> bool {
+    let mut depth = 0usize;
+    for w in text.as_bytes().windows(2) {
+        match w {
+            [b'<', b'/'] | [b'/', b'>'] => depth = depth.saturating_sub(1),
+            [b'<', b'?' | b'!'] => {}
+            [b'<', _] => {
+                depth += 1;
+                if depth > max {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn convert_with(text: &str, name: &str, dir: &Path, progress: &crate::Progress) -> Result<(Project, Report)> {
-    let doc = roxmltree::Document::parse(text).map_err(|e| format!("FCPXML not readable: {e}"))?;
+    if too_deep(text, 256) {
+        return Err("FCPXML not readable: nested too deeply".into());
+    }
+    let doc =roxmltree::Document::parse(text).map_err(|e| format!("FCPXML not readable: {e}"))?;
     let root = doc.root_element();
     if root.tag_name().name() != "fcpxml" {
         return Err("Not an FCPXML file".into());
@@ -107,7 +132,8 @@ fn convert_with(text: &str, name: &str, dir: &Path, progress: &crate::Progress) 
         formats.insert(id, (w, h, fd));
     }
     // assets
-    let mut assets: HashMap<String, Option<MediaRef>> = HashMap::new();
+    // asset → (media, `start`: the file's timecode, where the asset's own timeline begins)
+    let mut assets: HashMap<String, Option<(MediaRef, f64)>> = HashMap::new();
     let n = root.descendants().filter(|n| n.has_tag_name("asset")).count();
     progress.set(crate::Step::Probe, 0, n, "");
     for a in root.descendants().filter(|n| n.has_tag_name("asset")) {
@@ -140,7 +166,7 @@ fn convert_with(text: &str, name: &str, dir: &Path, progress: &crate::Progress) 
             Some(m)
         });
         progress.tick(&id);
-        assets.insert(id, m);
+        assets.insert(id, m.map(|m| (m, a.attribute("start").map(parse_time).unwrap_or(0.0))));
     }
     let seq = root
         .descendants()
@@ -170,14 +196,18 @@ fn convert_with(text: &str, name: &str, dir: &Path, progress: &crate::Progress) 
         let start_in = item.attribute("start").map(parse_time).unwrap_or(0.0);
         if tag == "gap" || clip_tags.contains(&tag) {
             if clip_tags.contains(&tag) {
-                if let Some(c) = make_clip(item, offset, &assets, &mut rep) {
-                    main.clips.push(c);
+                match make_clip(item, offset, &assets, &mut rep) {
+                    Some(c) => main.clips.push(c),
+                    // points to a compound clip (`media`), not to a file
+                    None if tag == "ref-clip" => rep.skip("Compound clips"),
+                    None => {}
                 }
             }
-            // connected clips: time relative to the parent clip
+            // connected clips (they carry `lane`; the `video` inside a `clip` is its own content):
+            // time relative to the parent clip
             for child in item
                 .children()
-                .filter(|n| n.is_element() && clip_tags.contains(&n.tag_name().name()))
+                .filter(|n| n.is_element() && clip_tags.contains(&n.tag_name().name()) && n.has_attribute("lane"))
             {
                 let lane: i32 = child
                     .attribute("lane")
@@ -208,6 +238,10 @@ fn convert_with(text: &str, name: &str, dir: &Path, progress: &crate::Progress) 
             rep.skip("Title");
         } else if tag == "transition" {
             rep.skip("Transitions");
+        } else if tag == "sync-clip" {
+            rep.skip("Compound clips");
+        } else if tag == "mc-clip" {
+            rep.skip("Multicam");
         }
     }
     p.timeline.tracks.push(main);
@@ -228,18 +262,29 @@ fn convert_with(text: &str, name: &str, dir: &Path, progress: &crate::Progress) 
 fn make_clip(
     n: roxmltree::Node,
     at: f64,
-    assets: &HashMap<String, Option<MediaRef>>,
+    assets: &HashMap<String, Option<(MediaRef, f64)>>,
     rep: &mut Report,
 ) -> Option<Clip> {
-    let r = n
-        .attribute("ref")
-        .or_else(|| n.descendants().find_map(|d| d.attribute("ref")))?;
-    let m = assets.get(r)?.as_ref()?;
+    // the element pointing to the asset: `n` itself (asset-clip, video, audio) or the one inside a `clip`
+    let (d, r) = n.descendants().find_map(|d| Some((d, d.attribute("ref")?)))?;
+    let (m, asset_start) = assets.get(r)?.as_ref()?;
     let dur = n
         .attribute("duration")
         .map(parse_time)
         .unwrap_or(m.duration.as_secs_f64());
-    let start = n.attribute("start").map(parse_time).unwrap_or(0.0);
+    let t = |e: roxmltree::Node, k| e.attribute(k).map(parse_time);
+    // times are in the asset's own timeline, which begins at its timecode (`asset_start`); in a
+    // `clip`: clip.start − inner.offset + inner.start − asset.start
+    let start = if d == n {
+        t(n, "start").unwrap_or(*asset_start) - asset_start
+    } else {
+        t(n, "start").unwrap_or(0.0) - t(d, "offset").unwrap_or(0.0) + t(d, "start").unwrap_or(*asset_start) - asset_start
+    };
+    let start = Time::from_secs_f64(start);
+    if start < Time::ZERO {
+        // before the beginning of the file (broken or hand-made file): from the beginning
+        rep.adjusted += 1;
+    }
     let mut c = Clip::new(
         ClipContent::Media {
             media: m.id,
@@ -248,7 +293,7 @@ fn make_clip(
         Time::from_secs_f64(at.max(0.0)),
         Time::from_secs_f64(dur.max(0.04)),
     );
-    c.source_in = Time::from_secs_f64(start);
+    c.source_in = start.max(Time::ZERO);
     rep.clips += 1;
     Some(c)
 }
@@ -277,6 +322,34 @@ mod tests {
         assert_eq!((p.media.len(), rep.clips, p.timeline.tracks[0].clips.len()), (1, 1, 1));
         let m = &p.media[0];
         assert_eq!((m.kind, m.width, m.height, m.duration), (MediaKind::Video, 1280, 720, Time::from_secs_f64(6.0)));
+    }
+
+    /// Camera files with timecode: clip times count from the asset's `start`, not from 0
+    /// (bug: `start="3605s"` became second 3605 of a 60 s file).
+    #[test]
+    fn clip_times_count_from_the_asset_timecode() {
+        let xml = r#"<fcpxml version="1.9"><resources><format id="r1" frameDuration="1001/30000s" width="1920" height="1080"/>
+            <asset id="r2" src="file:///does/not/exist.mov" start="3600s" duration="60s" hasVideo="1" format="r1"/></resources>
+            <library><event><project name="P"><sequence format="r1"><spine>
+              <asset-clip ref="r2" offset="0s" start="3605s" duration="2s"/>
+              <asset-clip ref="r2" offset="2s" start="86520120/24000s" duration="1s"/>
+              <clip offset="3s" start="20s" duration="2s"><video ref="r2" offset="20s" start="3610s" duration="10s"/></clip>
+              <asset-clip ref="r2" offset="5s" start="3590s" duration="1s"/>
+              <asset-clip ref="r2" offset="6s" duration="1s"/>
+              <sync-clip offset="7s" duration="1s"><asset-clip ref="r2" duration="1s"/></sync-clip>
+              <mc-clip ref="r9" offset="8s" duration="1s"/>
+            </spine></sequence></project></event></library></fcpxml>"#;
+        let (p, rep) = convert(xml, "P", Path::new("")).unwrap();
+        assert_eq!(p.settings.fps, cl_core::Rational::new(30000, 1001));
+        // the `video` inside the `clip` is its content, not a connected clip on a lane of its own
+        assert_eq!(p.timeline.tracks.len(), 1);
+        let src: Vec<Time> = p.timeline.tracks[0].clips.iter().map(|c| c.source_in).collect();
+        let s = Time::from_secs_f64;
+        // 3605 − 3600; 3605.005 − 3600; 20 − 20 + 3610 − 3600; before the file: from its start; no `start`: from its start
+        assert_eq!(src, [s(5.0), s(5.005), s(10.0), s(0.0), s(0.0)]);
+        assert_eq!(rep.adjusted, 1);
+        assert!(rep.skipped.iter().any(|(w, _)| w == "Compound clips"));
+        assert!(rep.skipped.iter().any(|(w, _)| w == "Multicam"));
     }
 
     #[test]

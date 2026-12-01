@@ -432,6 +432,9 @@ impl App {
                 if r.nested > 0 {
                     took.push(crate::tr(format!("{} compound clips resolved", r.nested)));
                 }
+                if r.adjusted > 0 {
+                    took.push(crate::tr(format!("{} clips start at the beginning of their file", r.adjusted)));
+                }
                 ui.label(dim(took.join("  ·  ")));
                 let skipped: usize = r.skipped.iter().map(|s| s.1).sum::<usize>() + r.failed.len();
                 if skipped > 0 {

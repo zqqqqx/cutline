@@ -387,8 +387,19 @@ fn old_name(p: &Path) -> PathBuf {
 pub fn download_to(
     url: &str,
     dest: &Path,
+    progress: impl FnMut(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    download_to_max(url, dest, progress, cancel, u64::MAX)
+}
+
+/// Like [`download_to`], stops with an error (and no file left) beyond `max` bytes.
+pub fn download_to_max(
+    url: &str,
+    dest: &Path,
     mut progress: impl FnMut(u64, u64),
     cancel: &AtomicBool,
+    max: u64,
 ) -> Result<(), String> {
     let (url, want) = split_sha(url);
     let resp = agent()
@@ -400,6 +411,9 @@ pub fn download_to(
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    if total > max {
+        return Err("File is too large".into());
+    }
     if let Some(d) = dest.parent() {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
@@ -418,9 +432,13 @@ pub fn download_to(
             if n == 0 {
                 break;
             }
+            done += n as u64;
+            // the server's length may be missing or wrong: count what really comes
+            if done > max {
+                return Err("File is too large".into());
+            }
             f.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             hasher.update(&buf[..n]);
-            done += n as u64;
             progress(done, total);
         }
         f.flush().map_err(|e| e.to_string())
@@ -933,6 +951,23 @@ mod tests {
         let base = serve(vec![b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()]);
         assert!(download_to(&format!("{base}/m"), &dest, |_, _| {}, &AtomicBool::new(false)).is_err());
         assert!(!dest.exists());
+    }
+
+    /// Stock downloads have a size cap: announced too large, or more coming than announced
+    /// (no length, chunked) → error and no file left.
+    #[test]
+    fn download_to_stops_at_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("v.mp4");
+        let no = AtomicBool::new(false);
+        let base = serve(vec![ok(b"hello", None)]);
+        assert_eq!(download_to_max(&format!("{base}/m"), &dest, |_, _| {}, &no, 4).unwrap_err(), "File is too large");
+        let base = serve(vec![b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n".to_vec()]);
+        assert_eq!(download_to_max(&format!("{base}/m"), &dest, |_, _| {}, &no, 4).unwrap_err(), "File is too large");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0, "no leftovers");
+        let base = serve(vec![ok(b"hello", None)]);
+        download_to_max(&format!("{base}/m"), &dest, |_, _| {}, &no, 5).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
     }
 
     fn zip_with(dir: &Path, entries: &[(&str, &[u8])]) -> PathBuf {

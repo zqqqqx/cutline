@@ -133,6 +133,36 @@ fn fcpxml_garbage_gives_errors() {
     assert_eq!((rep.missing.len(), p.timeline.tracks[0].clips.len()), (1, 1));
 }
 
+/// An import opens from memory: it gets the checks of a project read from disk (bug: `width="0"`
+/// opened as a 0×0 project, `start="-5s"` as a negative source time).
+#[test]
+fn fcpxml_hostile_values_give_a_valid_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("x.fcpxml");
+    for (w, h, fd) in [("0", "0", "1/500s"), ("4294967295", "17", "0s"), ("16", "99999", "-1/25s")] {
+        let xml = format!(
+            r#"<fcpxml version="1.9"><resources><format id="f" frameDuration="{fd}" width="{w}" height="{h}"/><asset id="a" src="file:///missing/a.mov" duration="1e300s"/></resources>
+            <library><event><project><sequence format="f"><spine>
+              <asset-clip ref="a" offset="-3s" start="-5s" duration="1e30s"/>
+              <asset-clip ref="a" offset="1e300s" start="1e300s" duration="1e300s"><asset-clip ref="a" lane="-1" offset="-1e300s" duration="-1s"/></asset-clip>
+            </spine></sequence></project></event></library></fcpxml>"#
+        );
+        std::fs::write(&f, xml).unwrap();
+        let (p, rep) = cl_import::import(&f).unwrap();
+        assert!(p.settings.valid(), "{w}×{h} {fd}: {:?}", p.settings);
+        assert_eq!(rep.adjusted, 1);
+        for c in p.timeline.tracks.iter().flat_map(|t| &t.clips) {
+            assert!(c.start >= Time::ZERO && c.source_in >= Time::ZERO && c.duration > Time::ZERO, "{c:?}");
+            assert!(c.end() <= Time::LIMIT + Time::LIMIT && c.source_in <= Time::LIMIT, "{c:?}");
+        }
+        assert_eq!(p.timeline.tracks[0].clips[0].source_in, Time::ZERO);
+    }
+    // very deep nesting: an error or a project, no stack overflow
+    let deep = format!("<fcpxml><sequence><spine>{}{}</spine></sequence></fcpxml>", "<clip>".repeat(100_000), "</clip>".repeat(100_000));
+    std::fs::write(&f, deep).unwrap();
+    assert!(cl_import::import(&f).is_err());
+}
+
 #[test]
 fn fcpxml_times_and_formats() {
     for (s, v) in [("3003/30000s", 0.1001), ("5s", 5.0), ("0s", 0.0), ("", 0.0), ("abc", 0.0), ("-5s", -5.0), ("1/0s", 1e9), ("10/s", 10.0)] {

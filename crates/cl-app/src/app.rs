@@ -318,6 +318,8 @@ pub struct App {
     pub clipboard: Vec<Clip>,
     /// Origin track per clip of the clipboard (same order)
     pub clipboard_src: Vec<TrackId>,
+    /// Media of the clipboard clips (the clipboard survives opening another project)
+    pub clipboard_media: Vec<MediaRef>,
     /// Track clicked after copying: Ctrl+V pastes there (otherwise origin track)
     pub paste_track: Option<TrackId>,
     /// Put a marker into the system clipboard on the next frame
@@ -584,6 +586,7 @@ impl App {
             selected_transition: None,
             clipboard: Vec::new(),
             clipboard_src: Vec::new(),
+            clipboard_media: Vec::new(),
             paste_track: None,
             copy_marker: false,
             live: None,
@@ -1989,6 +1992,13 @@ impl App {
             // target back to the origin track until a track is clicked again
             self.paste_track = None;
             (self.clipboard_src, self.clipboard) = clips.into_iter().unzip();
+            self.clipboard_media = self
+                .project
+                .media
+                .iter()
+                .filter(|m| self.clipboard.iter().any(|c| matches!(c.content, ClipContent::Media { media, .. } if media == m.id)))
+                .cloned()
+                .collect();
             self.copy_marker = true;
         }
     }
@@ -2005,12 +2015,28 @@ impl App {
         // origin track or last clicked track at the playhead; taken: push the following ones
         let clips: Vec<(TrackId, Clip)> = self.clipboard_src.iter().copied().zip(self.clipboard.iter().cloned()).collect();
         let items = cl_core::paste_targets(&self.project, &clips, self.paste_track, self.playhead);
-        let out = self.one_step(|s| {
-            s.apply_batch(cl_core::paste_splits(&s.project, &items));
-            s.apply_batch(cl_core::paste_ops(&s.project, &items))
+        // copied in another project: its media come along (missing files show as relinkable)
+        let mut first: Vec<EditOp> = self
+            .clipboard_media
+            .iter()
+            .filter(|m| self.project.media(m.id).is_none())
+            .map(|m| EditOp::ImportMedia { media: m.clone() })
+            .collect();
+        first.extend(cl_core::paste_splits(&self.project, &items));
+        let batch = |ops: Vec<EditOp>| EditOp::Batch { label: String::new(), ops };
+        // all or nothing: a failing paste leaves no split behind
+        let r = self.doc.lock().unwrap_or_else(|e| e.into_inner()).transaction(|d| {
+            if !first.is_empty() {
+                d.apply(batch(first), OpSource::Ui)?;
+            }
+            let ops = cl_core::paste_ops(d.project(), &items);
+            d.apply(batch(ops), OpSource::Ui)
         });
-        if let Some(OpOutput::Clip(c)) = out {
-            self.select_only(Some(c));
+        self.sync_project();
+        match r {
+            Ok(OpOutput::Clip(c)) => self.select_only(Some(c)),
+            Ok(_) => {}
+            Err(e) => self.toast_err(e.to_string()),
         }
     }
 
@@ -2158,6 +2184,8 @@ impl App {
                 .args(cl_media::decoder_args(&m.path))
                 .arg("-i")
                 .arg(&m.path)
+                // HDR source: the still in SDR colours, as the player shows it
+                .args(cl_media::sdr_filter(&m.path).map(|c| ["-vf", c]).into_iter().flatten())
                 .args(["-frames:v", "1"])
                 .arg(&out)
                 .stdin(std::process::Stdio::null())
@@ -4697,6 +4725,63 @@ fn unreadable_file_gives_a_short_message() {
     assert!(app.import_media(vec![f]).is_empty());
     let msgs: Vec<&str> = app.toasts.iter().map(|t| t.0.as_str()).collect();
     assert_eq!(msgs, ["Cannot read file: “broken.mp4”"]);
+}
+
+/// Copy in one project, paste in another: the media come along, and a paste that fails leaves
+/// the target as it was (bug: the clip under the playhead was split, then "media not found").
+#[test]
+fn paste_into_another_project_is_all_or_nothing() {
+    let s = Time::from_secs_f64;
+    let video = |name: &str| MediaRef {
+        id: MediaId::new(),
+        path: PathBuf::from(format!("/missing/{name}.mp4")),
+        kind: MediaKind::Video,
+        duration: s(10.0),
+        width: 640,
+        height: 360,
+        fps: None,
+        has_audio: false,
+        audio_streams: 0,
+        video_codec: None,
+        audio_codec: None,
+        has_alpha: false,
+    };
+    let project = |m: &MediaRef, len: f64| {
+        let mut p = Project::new("p");
+        let mut t = Track::new(TrackKind::Video);
+        t.main = true;
+        t.clips.push(Clip::new(ClipContent::Media { media: m.id, kind: m.kind }, Time::ZERO, s(len)));
+        p.timeline.tracks.push(t);
+        p.media.push(m.clone());
+        p
+    };
+    let (ma, mb) = (video("a"), video("b"));
+    let mut app = crate::saving::tests::test_app();
+    app.set_doc(project(&ma, 4.0));
+    let id = app.project.timeline.tracks[0].clips[0].id;
+    app.select_only(Some(id));
+    app.copy_selection();
+    assert_eq!(app.clipboard_media, [ma.clone()]);
+    app.set_doc(project(&mb, 6.0));
+    let before = app.project.to_json();
+    app.paste_track = Some(app.project.timeline.tracks[0].id);
+    app.playhead = s(2.0);
+    fn app_steps(app: &App) -> usize {
+        app.doc.lock().unwrap().undo_entries().len()
+    }
+    // the media is not at hand: nothing changes, not even the split
+    let media = std::mem::take(&mut app.clipboard_media);
+    app.paste();
+    assert_eq!((app.project.to_json(), app_steps(&app)), (before.clone(), 0));
+    // with the media: taken over, split and pasted as one undo step
+    app.clipboard_media = media;
+    app.paste();
+    assert!(app.project.media(ma.id).is_some());
+    assert_eq!(app.project.timeline.tracks[0].clips.len(), 3);
+    assert_eq!(app_steps(&app), 1);
+    app.undo();
+    app.sync_project();
+    assert_eq!(app.project.to_json(), before);
 }
 
 /// A stock download still running when the project changes is not inserted into the new project

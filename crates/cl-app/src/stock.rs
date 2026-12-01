@@ -41,7 +41,7 @@ fn save_keys(k: &Keys) {
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    let _ = crate::paths::write_atomic(&p, serde_json::to_string_pretty(k).unwrap_or_default());
+    let _ = crate::paths::write_private(&p, serde_json::to_string_pretty(k).unwrap_or_default());
 }
 
 /// A search hit (Freesound or Pexels)
@@ -235,13 +235,16 @@ pub fn pexels_search(key: &str, q: &str, photos: bool) -> Result<Vec<Hit>, Strin
         .collect())
 }
 
-fn safe(s: &str) -> String {
-    s.chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
-        .take(60)
-        .collect::<String>()
-        .trim()
-        .to_string()
+/// Largest stock download: Pexels videos are taken up to 1080p, a few hundred MB for long ones
+const MAX_DOWNLOAD: u64 = 2 << 30;
+
+/// File name of a download, built only from our cleaned title and id (the server's answer never
+/// names a file): no path separators, control characters or device names, title cut to 60
+/// characters (as before, so earlier downloads are found again), id to 40; the extension is ours.
+fn file_name(h: &Hit) -> String {
+    let title: String = h.title.chars().take(60).collect();
+    let id: String = crate::epidemic::store_name(&h.id).chars().take(40).collect();
+    format!("{} {id}.{}", crate::export_ui::file_safe(&title), h.ext).trim_start().to_string()
 }
 
 impl App {
@@ -388,7 +391,7 @@ impl App {
                 crate::library::Kind::Sound
                     .dir()
                     .join("Freesound")
-                    .join(format!("{} {}.{}", safe(&h.title), h.id, h.ext))
+                    .join(file_name(&h))
             } else {
                 let base = self
                     .project_path
@@ -398,8 +401,7 @@ impl App {
                             .map(|d| d.join(format!("{}-media", crate::paths::safe_name(&self.project.name))))
                     })
                     .unwrap_or_else(|| crate::paths::data_dir().join("Stock"));
-                base.join("Pexels")
-                    .join(format!("{} {}.{}", safe(&h.title), h.id, h.ext))
+                base.join("Pexels").join(file_name(&h))
             };
             let (tx, c) = (self.stock.tx.clone(), ctx.clone());
             std::thread::spawn(move || {
@@ -407,7 +409,7 @@ impl App {
                     Ok(())
                 } else {
                     // writes *.part first: an aborted download is never reused
-                    cl_update::download_to(&h.url, &dest, |_, _| {}, &Default::default())
+                    cl_update::download_to_max(&h.url, &dest, |_, _| {}, &Default::default(), MAX_DOWNLOAD)
                 };
                 let _ = tx.send(Msg::Downloaded(which, r.map(|_| (dest, h.title.clone()))));
                 c.request_repaint();
@@ -435,6 +437,31 @@ impl App {
                     crate::epidemic::open_url(url);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bug: a string id from the service went into the file name with its quotes and any `/` or `..`
+    /// (climbed folders on macOS/Linux, failed every download on Windows); long or control-character
+    /// titles failed too.
+    #[test]
+    fn stock_file_names_come_from_our_own_cleaned_name() {
+        let hit = |title: &str, id: &str| Hit { title: title.into(), id: id.into(), info: String::new(), url: String::new(), ext: "mp4", license: String::new() };
+        // earlier names stay the same (the file is found again instead of downloaded twice)
+        assert_eq!(file_name(&hit(" Rain on a roof ", "123")), "Rain on a roof 123.mp4");
+        assert_eq!(file_name(&hit("", "123")), "123.mp4");
+        let d = tempfile::tempdir().unwrap();
+        for (title, id) in [("x", "\"../../x\""), ("a/b\\c:d\u{7}\n", "1"), ("CON", "NUL"), (&"Ä".repeat(400), &"9".repeat(400)), ("..", ".."), ("x", "a/../../b")] {
+            let n = file_name(&hit(title, id));
+            assert!(!n.contains(['/', '\\']) && !n.chars().any(char::is_control) && n.ends_with(".mp4"), "{n:?}");
+            assert!(n.chars().count() <= 60 + 1 + 40 + 4, "{n:?}");
+            let p = d.path().join(&n);
+            std::fs::write(&p, b"x").unwrap_or_else(|e| panic!("{n:?}: {e}"));
+            assert_eq!(p.parent(), Some(d.path()));
         }
     }
 }

@@ -1515,7 +1515,7 @@ fn audible(p: &Project, s: &ExportSettings) -> bool {
 
 /// Name for files and folders: characters Windows forbids become `_`; length and
 /// device names as with project files ([`crate::paths::fit_name`]).
-fn file_safe(name: &str) -> String {
+pub(crate) fn file_safe(name: &str) -> String {
     let s: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c }).collect();
     crate::paths::fit_name(&s)
 }

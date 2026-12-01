@@ -640,7 +640,7 @@ fn build_single(p: &Project, s: &ExportSettings, fonts: FontResolver, out: &Path
         )
     });
 
-    std::fs::write(workdir.path().join("graph.txt"), ctx.graph.join(";\n"))?;
+    std::fs::write(workdir.path().join("graph.txt"), graph_text(&ctx.graph))?;
     // measuring run over the audio only (same graph as the preview), not over the whole video
     let measure = match (s.loudness, &alabel) {
         (Some(target), Some(_)) => {
@@ -657,7 +657,7 @@ fn build_single(p: &Project, s: &ExportSettings, fonts: FontResolver, out: &Path
                     .map(String::from),
             );
             alabel = Some("anorm".into());
-            Some(Measure { args, target, graph: ctx.graph.join(";\n") })
+            Some(Measure { args, target, graph: graph_text(&ctx.graph) })
         }
         _ => None,
     };
@@ -745,12 +745,21 @@ fn color_args(s: &ExportSettings) -> Vec<String> {
 
 /// An FFmpeg call of a section: graph into the file `gfile`, inputs, outputs.
 fn section_run(dir: &Path, gfile: &str, inputs: Vec<String>, graph: &[String], outs: Vec<String>) -> Result<Vec<String>> {
-    std::fs::write(dir.join(gfile), graph.join(";\n"))?;
+    std::fs::write(dir.join(gfile), graph_text(graph))?;
     let mut args = head();
     args.extend(inputs);
     args.extend(["-/filter_complex".into(), gfile.into()]);
     args.extend(outs);
     Ok(args)
+}
+
+/// Scaler flags for the conversions FFmpeg inserts itself (YUV ↔ RGB between filters): without
+/// `full_chroma_int` they lose 2–3 levels.
+const SWS_FLAGS: &str = "sws_flags=bicubic+full_chroma_int";
+
+/// Text of a graph file: the scaler flags first, then the chains.
+pub(crate) fn graph_text(lines: &[String]) -> String {
+    format!("{SWS_FLAGS};\n{}", lines.join(";\n"))
 }
 
 /// Fixed head arguments of every export run (progress via stdout).
@@ -956,14 +965,14 @@ fn build_sections(
             margs.extend(raw_in);
             margs.extend(["-/filter_complex", "measure.txt", "-map", "[m]", "-t", &d, "-f", "null", "-"].map(String::from));
             alabel = Some("anorm");
-            Some(Measure { args: margs, target, graph: graph.join(";\n") })
+            Some(Measure { args: margs, target, graph: graph_text(&graph) })
         }
         _ => None,
     };
     let chapters = chapters_input(p, s, (start, end), workdir.path())?;
     args.extend(chapters.iter().cloned());
     if !graph.is_empty() {
-        std::fs::write(workdir.path().join("graph.txt"), graph.join(";\n"))?;
+        std::fs::write(workdir.path().join("graph.txt"), graph_text(&graph))?;
         args.extend(["-/filter_complex".into(), "graph.txt".into()]);
     }
     if let Some(v) = &vmap {

@@ -89,16 +89,6 @@ fn dev_base(dev: bool, var: Option<String>) -> Option<String> {
 }
 
 /// File with tokens and key: on Unix readable only by the owner (Windows: profile ACL)
-fn write_private(p: &Path, data: String) -> std::io::Result<()> {
-    paths::write_atomic(p, data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
 fn store_path() -> PathBuf {
     paths::data_dir()
         .join("Integrations")
@@ -159,7 +149,7 @@ impl EsState {
             },
             downloads: self.downloads.clone(),
         };
-        let _ = write_private(&p, serde_json::to_string_pretty(&s).unwrap_or_default());
+        let _ = paths::write_private(&p,serde_json::to_string_pretty(&s).unwrap_or_default());
     }
 
     /// Background task with its own client (token refresh is reported back).
@@ -851,7 +841,7 @@ fn es_store_dir() -> PathBuf {
     paths::data_dir().join("Epidemic Sound").join(cl_core::legacy::TRACKS_DIR)
 }
 
-fn store_name(id: &str) -> String {
+pub(crate) fn store_name(id: &str) -> String {
     id.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
@@ -874,7 +864,8 @@ fn stored_ids(dir: &Path) -> HashSet<String> {
 /// "Artist - Title.mp3" only stays for files that already belong to this ID (older projects); otherwise
 /// the track ID goes into the name, so that two tracks with the same name do not share a file.
 fn track_dest(dir: &Path, name: &str, id: &str, downloads: &BTreeMap<PathBuf, String>) -> (PathBuf, bool) {
-    let safe: String = name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    // also no control characters, device names or overlong names (the title comes from the service)
+    let safe = crate::export_ui::file_safe(name);
     let old = dir.join(format!("{safe}.mp3"));
     if downloads.get(&old).is_some_and(|i| i == id) {
         return (old, true);
@@ -1035,7 +1026,7 @@ mod store_tests {
         use std::os::unix::fs::PermissionsExt;
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("epidemic-sound.json");
-        write_private(&p, "{\"api_key\":\"epidemic_live_TEST\"}".into()).unwrap();
+        paths::write_private(&p, "{\"api_key\":\"epidemic_live_TEST\"}").unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
     }
 

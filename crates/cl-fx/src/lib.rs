@@ -1377,7 +1377,8 @@ pub fn preview_graph(
         }
         pre.push(format!("fps={}/{}", fps.num, fps.den));
     }
-    pre.push(format!("scale={w}:{h}:flags=bilinear"));
+    // as `cl_media`'s plain decode: exact YUV → RGB (the export's colours)
+    pre.push(format!("scale={w}:{h}:flags=bilinear+full_chroma_int"));
     let mut lines = vec![format!("[0:v]{}[pre]", pre.join(","))];
     let mut matte = None;
     if let Some((m, win)) = cutout {

@@ -44,12 +44,13 @@ fn patch_src() -> String {
 }
 
 /// Sources with the patches: video tagged BT.709 limited, untagged video (BT.601 limited, as
-/// FFmpeg writes it), video tagged BT.709 full range, PNG still.
-fn sources(dir: &Path) -> [MediaRef; 4] {
+/// FFmpeg writes it), video tagged BT.709 full range, PNG still, HDR video (HLG and PQ, BT.2020,
+/// 10-bit HEVC as phones record it).
+fn sources(dir: &Path) -> [MediaRef; 6] {
     std::fs::create_dir_all(dir).unwrap();
     let x264 = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "4"];
     let tag = |range: &str| format!("setparams=range={range}:colorspace=bt709:color_primaries=bt709:color_trc=bt709");
-    let files = [dir.join("tagged.mp4"), dir.join("untagged.mp4"), dir.join("full.mp4"), dir.join("still.png")];
+    let files = [dir.join("tagged.mp4"), dir.join("untagged.mp4"), dir.join("full.mp4"), dir.join("still.png"), dir.join("hlg.mp4"), dir.join("pq.mp4")];
     let vf709 = format!("scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{}", tag("tv"));
     let vffull = format!("scale=out_color_matrix=bt709:out_range=pc,format=yuv420p,{}", tag("pc"));
     let src = patch_src();
@@ -62,14 +63,21 @@ fn sources(dir: &Path) -> [MediaRef; 4] {
         ffmpeg(&a, f);
     }
     ffmpeg(&["-f", "lavfi", "-i", &src, "-frames:v", "1"], &files[3]);
+    for (f, (trc, npl)) in files[4..].iter().zip([("arib-std-b67", "100"), ("smpte2084", "203")]) {
+        let vf = format!("format=gbrpf32le,zscale=tin=bt709:pin=bt709:min=gbr:rin=full:npl={npl}:t={trc}:p=bt2020:m=2020_ncl:r=tv,format=yuv420p10le");
+        let x265 = ["-c:v", "libx265", "-x265-params", "log-level=error:crf=4", "-color_trc", trc, "-color_primaries", "bt2020", "-colorspace", "bt2020nc", "-color_range", "tv"];
+        let mut a = vec!["-f", "lavfi", "-i", &src, "-vf", &vf];
+        a.extend(x265);
+        ffmpeg(&a, f);
+    }
     });
     files.map(|f| cl_media::probe(&f).unwrap_or_else(|e| panic!("{}: {e}", f.display())))
 }
 
 /// 0–1 s only a text (generated picture), 1–2 s still, 2–3 s untagged video, 3–4 s tagged
-/// video, 4–5 s full-range video: with two inputs per section the first section has no tagged
-/// input, the second only tagged ones.
-fn project(m: &[MediaRef; 4]) -> Project {
+/// video, 4–5 s full-range video, 5–6 s HLG, 6–7 s PQ: with two inputs per section the first
+/// section has no tagged input, the second only tagged ones.
+fn project(m: &[MediaRef; 6]) -> Project {
     let mut p = Project::new("Color");
     p.settings.width = W;
     p.settings.height = H;
@@ -77,7 +85,7 @@ fn project(m: &[MediaRef; 4]) -> Project {
     p.media.extend(m.iter().cloned());
     let s = Time::from_secs_f64;
     let mut v = Track::new(TrackKind::Video);
-    for (i, at) in [(3, 1.0), (1, 2.0), (0, 3.0), (2, 4.0)] {
+    for (i, at) in [(3, 1.0), (1, 2.0), (0, 3.0), (2, 4.0), (4, 5.0), (5, 6.0)] {
         let kind = if i == 3 { MediaKind::Image } else { MediaKind::Video };
         v.clips.push(Clip::new(ClipContent::Media { media: m[i].id, kind }, s(at), s(1.0)));
     }
@@ -163,19 +171,20 @@ fn assert_none(fails: Vec<String>) {
 
 /// Largest difference per clip between the patches decoded as BT.709 limited (what the tags
 /// say; players also assume it for untagged HD) and the RGB that went in: frames 45 (still),
-/// 75 (untagged), 105 (tagged), 135 (full range).
+/// 75 (untagged), 105 (tagged), 135 (full range), 165 (HLG), 195 (PQ).
 fn patch_errors(f: &Path) -> Vec<(&'static str, i32)> {
     let o = cl_media::ffmpeg_command()
         .unwrap()
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(f)
-        .args(["-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgb24", "-f", "rawvideo", "-"])
+        // exact reader: the default YUV → RGB step alone lost 1–2 levels
+        .args(["-vf", "scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int,format=rgb24", "-f", "rawvideo", "-"])
         .output()
         .unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let size = (W * H * 3) as usize;
     let frames: Vec<&[u8]> = o.stdout.chunks_exact(size).collect();
-    [("still", 45), ("untagged", 75), ("tagged BT.709", 105), ("full range", 135)]
+    [("still", 45), ("untagged", 75), ("tagged BT.709", 105), ("full range", 135), ("HLG", 165), ("PQ", 195)]
         .into_iter()
         .map(|(name, n)| {
             let fr = frames[n];
@@ -195,9 +204,10 @@ fn patch_errors(f: &Path) -> Vec<(&'static str, i32)> {
 
 fn check_patches(f: &Path, what: &str, fails: &mut Vec<String>) {
     let e = patch_errors(f);
-    // a wrong matrix or range costs 16–21 here; the rest is quantisation (the overlays composite
-    // in 4:2:0, then the encoder): measured up to 9
-    if e.iter().any(|x| x.1 > 10) {
+    // a wrong matrix or range costs 16–21 here, HDR read as SDR up to 60. Bug: the overlays mixed
+    // in 4:2:0 BT.601 and the step to BT.709 lost 3 levels (measured up to 9 with the encoder);
+    // now only quantisation and the encoder remain (measured up to 3; before up to 7)
+    if e.iter().any(|x| x.1 > 4) {
         fails.push(format!("{what}: patches decoded as BT.709 limited differ from the input (max per clip): {e:?}"));
     }
 }
@@ -326,4 +336,34 @@ fn lossless_sections_retag_before_the_encoder() {
         }
     }
     assert_none(fails);
+}
+
+/// The graph of SDR sources gets no HDR conversion; every graph file starts with the exact scaler
+/// flags, and every overlay of the composite names its (RGB) format: FFmpeg's default mixed in
+/// 4:2:0 BT.601 (bug: exports about 3 levels darker).
+#[test]
+fn graphs_composite_in_rgb_and_convert_only_hdr() {
+    let m = sources(&media_dir());
+    let mut p = project(&m);
+    let dir = tempfile::tempdir().unwrap();
+    for sections in [false, true] {
+        let job = if sections { build_limited(&p, &ExportSettings::from_project(&p), &no_fonts, &dir.path().join("a.mp4"), 2).unwrap() } else { build(&p, &ExportSettings::from_project(&p), &no_fonts, &dir.path().join("a.mp4")).unwrap() };
+        let files: Vec<_> = std::fs::read_dir(job.workdir.path()).unwrap().flatten().map(|e| e.path()).filter(|f| f.file_name().unwrap().to_string_lossy().starts_with("graph")).collect();
+        assert!(!files.is_empty());
+        let mut hdr = 0;
+        for f in files {
+            let g = std::fs::read_to_string(&f).unwrap();
+            assert!(g.starts_with("sws_flags=bicubic+full_chroma_int;\n"), "{}", f.display());
+            for o in g.split("overlay=").skip(1) {
+                let opts = o.split(['[', ',']).next().unwrap();
+                assert!(opts.contains("format="), "{}: overlay={opts}", f.display());
+            }
+            hdr += g.matches("zscale=").count();
+        }
+        assert!(hdr >= 2, "HLG and PQ clips are converted (sections {sections})");
+    }
+    // only the SDR clips: no conversion anywhere
+    p.timeline.tracks[0].clips.truncate(4);
+    let job = build(&p, &ExportSettings::from_project(&p), &no_fonts, &dir.path().join("b.mp4")).unwrap();
+    assert!(!std::fs::read_to_string(job.workdir.path().join("graph.txt")).unwrap().contains("zscale"));
 }
