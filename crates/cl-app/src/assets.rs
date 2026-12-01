@@ -152,6 +152,10 @@ impl App {
     /// and after pack changes), so the Sounds tab already has them when opened.
     pub fn prewarm_sounds(&mut self) {
         use crate::library::Kind;
+        // the first audio window with a pitch voice asks FFmpeg for rubberband (≈0.3 s): not on the UI thread
+        let _ = std::thread::Builder::new().name("cl-warm-rubberband".into()).spawn(|| {
+            cl_fx::audio::rubberband_available();
+        });
         let mut all: Vec<crate::library::Item> = cl_fx::catalog::list_all(cl_fx::catalog::Kind::Sound)
             .into_iter()
             .filter_map(|e| catalog_item(e, "builtin:sfx:", |id| cl_fx::sfx::sfx(id).map(|s| s.id)))

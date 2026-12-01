@@ -252,7 +252,8 @@ fn skip_with_lead(c: &Clip, start: Time, lead: f64) -> f64 {
 /// matches the clip decoded from its start: 1 s for filters with no or short memory (EQ, filters,
 /// echo, volume), [`SETTLE_LEAD`] for level followers and noise trackers, reverb at least its
 /// impulse response (tail incl. pre-delay) plus the pre-delay again. `None`: a filter whose state
-/// cannot be bounded (pitch shift, time stretch, vibrato phase, FFT resynthesis) – no jump.
+/// cannot be bounded (pitch shift, time stretch, vibrato phase, FFT resynthesis, loudness
+/// normalization: its gain follows the whole clip before the window) – no jump.
 pub(crate) fn audio_lead(a: &AudioFx) -> Option<f64> {
     // the reverb (convolution, its impulse response built in the graph) is bounded by its length
     let mut lead = match a.reverb > 0.0 {
@@ -264,7 +265,7 @@ pub(crate) fn audio_lead(a: &AudioFx) -> Option<f64> {
         match f.split('=').next().unwrap_or("").trim() {
             "volume" | "highpass" | "lowpass" | "bandreject" | "bass" | "treble" | "equalizer" | "aformat" | "aresample"
             | "acrusher" | "extrastereo" | "aecho" => {}
-            "acompressor" | "agate" | "alimiter" | "afftdn" | "adeclick" | "loudnorm" => lead = lead.max(SETTLE_LEAD),
+            "acompressor" | "agate" | "alimiter" | "afftdn" | "adeclick" => lead = lead.max(SETTLE_LEAD),
             // also the pieces of quoted expressions (robot voice): unknown, no jump
             _ => return None,
         }
@@ -273,8 +274,7 @@ pub(crate) fn audio_lead(a: &AudioFx) -> Option<f64> {
 }
 
 /// Lead-in for filters that follow the level or the noise floor (compressor, gate, limiter, noise
-/// reduction, loudness): their attack/release and tracking times are well below a second, the
-/// loudness window is 3 s.
+/// reduction): their attack/release and tracking times are well below a second.
 const SETTLE_LEAD: f64 = 8.0;
 
 /// [`lead_skip`] for the sound. Picture-only effects (cut-out, person) do not matter. A clip with an
@@ -947,13 +947,25 @@ fn place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, fmt: &st
 
 /// Place the sprite with blend mode `m` ([`Blend::mix`]): only on its frames (like [`effect_layer`]),
 /// the image below in RGB, the sprite laid on a full frame of the mode's neutral colour (fades it by
-/// its alpha), both mixed by FFmpeg `blend`, the result laid back over the image.
+/// its alpha), both mixed by FFmpeg `blend`, the result laid back over the image. Transparent export:
+/// the blended window keeps the alpha below and lies over the sprite placed normally, so over empty
+/// area the clip shows as with Normal.
 fn blend_place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, m: Blend) -> String {
     let (n0, n1, fd) = frame_span(ctx, start, end);
     let n0m = n0.max(0);
     if n1 <= n0m {
         return cur.to_string();
     }
+    // shortcut: a partly transparent image below mixes both looks by its alpha instead of exact
+    // W3C compositing; upgrade if soft-edged backdrops in transparent exports look off
+    let mut sp = Sprite { label: sp.label.clone(), x: sp.x.clone(), y: sp.y.clone() };
+    let plain = ctx.alpha.then(|| {
+        let (blended, normal) = (ctx.label("bs"), ctx.label("bs"));
+        ctx.graph.push(format!("[{}]split=2[{blended}][{normal}]", sp.label));
+        sp.label = blended;
+        Sprite { label: normal, x: sp.x.clone(), y: sp.y.clone() }
+    });
+    let sp = &sp;
     let rgb = if ctx.alpha { "gbrap" } else { "gbrp" };
     let (a, b, bw, nt) = (ctx.label("ba"), ctx.label("bb"), ctx.label("bw"), ctx.label("bn"));
     ctx.graph.push(format!("[{cur}]split=2[{a}][{b}]"));
@@ -973,6 +985,10 @@ fn blend_place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, m:
     }
     let top = place(ctx, &nt, sp, start, end, ":format=gbrp");
     ctx.start = export_start;
+    let under = match &plain {
+        Some(normal) => place(ctx, &a, normal, start, end, ":format=auto"),
+        None => a,
+    };
     let mode = match m {
         Blend::Normal => "normal",
         Blend::Multiply => "multiply",
@@ -997,7 +1013,7 @@ fn blend_place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, m:
         ctx.graph.push(format!("[{pre}]null[{win}]"));
     }
     ctx.graph.push(format!(
-        "[{a}][{win}]overlay=eof_action=pass{}:enable='between(t,{},{})'[{out}]",
+        "[{under}][{win}]overlay=eof_action=pass{}:enable='between(t,{},{})'[{out}]",
         if ctx.alpha { ":format=auto" } else { "" },
         f((n0m as f64 - 0.5) * fd),
         f((n1 as f64 - 0.5) * fd)

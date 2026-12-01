@@ -768,9 +768,19 @@ fn picker_open_id() -> egui::Id {
     egui::Id::new("color-picker-open")
 }
 
+fn picker_changed_id() -> egui::Id {
+    egui::Id::new("color-picker-changed")
+}
+
 /// Was a color picker popup open in this frame? The app folds all its changes into one undo step.
 pub fn color_picker_open(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(picker_open_id())) == Some(ctx.cumulative_pass_nr())
+}
+
+/// Did a color picker change its colour in this frame? Only such steps are folded, not other
+/// edits made while a picker is open (shortcuts, timeline drags, MCP).
+pub fn color_picker_changed(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<u64>(picker_changed_id())) == Some(ctx.cumulative_pass_nr())
 }
 
 fn color_picker(ui: &mut egui::Ui, rgba: &mut [u8; 4]) -> bool {
@@ -788,6 +798,8 @@ fn color_picker(ui: &mut egui::Ui, rgba: &mut [u8; 4]) -> bool {
     }
     if r.changed() {
         *rgba = c.to_srgba_unmultiplied();
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(picker_changed_id(), pass));
         return true;
     }
     false

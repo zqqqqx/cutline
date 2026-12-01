@@ -30,6 +30,8 @@ pub struct Document {
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
     revision: u64,
+    /// Revision right after the last undo, redo or rollback (see [`Self::squash_since`])
+    jumped: u64,
     pub max_history: usize,
 }
 
@@ -40,6 +42,7 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 0,
+            jumped: 0,
             max_history: 100,
         }
     }
@@ -100,6 +103,7 @@ impl Document {
             snapshot: current,
         });
         self.revision += 1;
+        self.jumped = self.revision;
         Ok(label)
     }
 
@@ -114,6 +118,7 @@ impl Document {
             snapshot: current,
         });
         self.revision += 1;
+        self.jumped = self.revision;
         Ok(label)
     }
 
@@ -133,16 +138,21 @@ impl Document {
 
     /// Merge all steps since revision `rev` (noted before with [`Self::revision`]) into ONE,
     /// e.g. new track + clip in it: undo then takes back both.
-    /// Label and source of the last step stay. No undo/redo in between.
-    pub fn squash_since(&mut self, rev: u64) {
+    /// Label and source of the last step stay. After an undo or redo since `rev` (e.g. from MCP)
+    /// nothing is merged – the newest steps would no longer all be new ones – and it returns false.
+    pub fn squash_since(&mut self, rev: u64) -> bool {
+        if self.jumped > rev {
+            return false;
+        }
         let n = (self.revision.saturating_sub(rev) as usize).min(self.undo.len());
         if n < 2 {
-            return;
+            return true;
         }
         let mut tail = self.undo.split_off(self.undo.len() - n);
         let mut last = tail.pop().expect("n >= 2");
         last.snapshot = tail.swap_remove(0).snapshot;
         self.undo.push(last);
+        true
     }
 
     /// `f` as ONE history step; if `f` fails, the project stays as before and without
@@ -152,13 +162,16 @@ impl Document {
         let before = self.project.clone();
         let r = f(self);
         match r {
-            Ok(_) => self.squash_since(rev),
+            Ok(_) => {
+                self.squash_since(rev);
+            }
             Err(_) => {
                 let n = (self.revision.saturating_sub(rev) as usize).min(self.undo.len());
                 self.undo.truncate(self.undo.len() - n);
                 if self.project != before {
                     self.project = before;
                     self.revision += 1;
+                    self.jumped = self.revision;
                 }
             }
         }
@@ -775,6 +788,19 @@ mod tests {
         let rev = d.revision();
         d.apply(EditOp::InsertTrack { index: 0, kind: TrackKind::Text }, OpSource::Ui).unwrap();
         d.squash_since(rev);
+        assert_eq!(d.undo_entries().len(), 2);
+        // an undo and a new step since `rev` (MCP while a colour picker folds): the step that is now
+        // newest but one is an older one, it stays its own
+        let rev = d.revision();
+        d.undo().unwrap();
+        d.apply(EditOp::InsertTrack { index: 0, kind: TrackKind::Sticker }, OpSource::Ui).unwrap();
+        assert!(!d.squash_since(rev));
+        assert_eq!(d.undo_entries().len(), 2);
+        // likewise a redo
+        let rev = d.revision();
+        d.undo().unwrap();
+        d.redo().unwrap();
+        assert!(!d.squash_since(rev));
         assert_eq!(d.undo_entries().len(), 2);
     }
 

@@ -129,7 +129,6 @@ jobs:
           elif [ "${{ runner.os }}" = "macOS" ]; then
             # the GitHub release archive onnxruntime-osx-arm64-1.31.1.tgz is not reachable; the same
             # version's official NuGet package from Microsoft carries the osx-arm64 library
-            curl -sfIL -o /dev/null -w 'GitHub tgz: HTTP %{http_code}\n' https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-osx-arm64-1.31.1.tgz || true
             curl -sfL -o ort.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.31.1/microsoft.ml.onnxruntime.1.31.1.nupkg
             echo "6871ccbc97f3d5bdb4095a1dcec33aa78d56f6ed8de5980ef5fa1d9f2e7c679a  ort.nupkg" | shasum -a 256 -c -
             unzip -q -o ort.nupkg 'runtimes/osx-arm64/native/*' -d ort

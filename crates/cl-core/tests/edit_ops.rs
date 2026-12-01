@@ -662,6 +662,9 @@ fn track_volume_is_limited_undoable_and_old_projects_load() {
         assert_eq!(vol(&d), want);
     }
     assert!(d.project().to_json().contains("\"volume_db\": -12.5"));
+    // a hand-edited file with +1000 dB loads at the end of the range (review finding: only the op clamped)
+    let wild = d.project().to_json().replace("\"volume_db\": -12.5", "\"volume_db\": 1000.0");
+    assert_eq!(Project::from_json(&wild).unwrap().timeline.tracks[0].volume_db, 12.0);
     assert_eq!(Project::from_json(&d.project().to_json()).unwrap(), *d.project());
     d.undo().unwrap();
     assert_eq!(vol(&d), 12.0, "one step back");

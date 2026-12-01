@@ -38,6 +38,7 @@
 - **Replacing a clip leaves the others in place.** A shorter file shortens only the replaced clip and leaves a gap, also on the main track with the magnet on.
 - **No false crash report.** After a shutdown, a power loss or when Cutline was ended from outside, the next start no longer offers to send a crash report; the short notice with Export log stays.
 - **4K playback no longer waits on a silent graphics card.** If the hardware decoder delivers no picture within 4 seconds, the player switches to software decoding for that file instead of staying black.
+- **Mac: file names stay as they are in messages.** Messages naming a file or project, such as “Alt+J Remix.cutline”, no longer turn Ctrl+ and Alt+ in that name into Cmd+ and Option+.
 
 ### Deutsch
 
@@ -54,6 +55,7 @@
 - **Clip ersetzen lässt die anderen stehen.** Eine kürzere Datei kürzt nur den ersetzten Clip und lässt eine Lücke, auch auf der Hauptspur mit Magnet.
 - **Kein falscher Absturzbericht.** Nach dem Herunterfahren, einem Stromausfall oder wenn Cutline von außen beendet wurde, bietet der nächste Start keinen Absturzbericht mehr an; der kurze Hinweis mit Protokoll exportieren bleibt.
 - **4K-Wiedergabe wartet nicht mehr auf eine stumme Grafikkarte.** Liefert der Hardware-Decoder nach 4 Sekunden kein Bild, wechselt der Player für diese Datei auf Software-Decodierung, statt schwarz zu bleiben.
+- **Mac: Dateinamen bleiben in Meldungen unverändert.** Meldungen mit einem Datei- oder Projektnamen wie „Alt+J Remix.cutline“ machen aus Strg+ und Alt+ in diesem Namen nicht mehr Cmd+ und Option+.
 
 ## 0.24.0 – 2026-11-30
 

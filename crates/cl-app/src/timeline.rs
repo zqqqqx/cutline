@@ -1313,6 +1313,11 @@ impl App {
     /// no room from the narrow head, like the playback volume). One drag is one undo step.
     fn track_volume_popup(&mut self, ui: &egui::Ui, icon: &egui::Response, track: TrackId, db: f32) {
         let pop = icon.id.with("volume");
+        // a running drag or typing: revision before it and the frame it was last seen in; one not seen
+        // in the frame before (the head was not drawn) is over and stays as it is
+        let gesture = pop.with("rev");
+        let pass = ui.ctx().cumulative_pass_nr();
+        let mut running = ui.data_mut(|d| d.remove_temp::<(u64, u64)>(gesture)).filter(|g| g.1 + 1 >= pass).map(|g| g.0);
         let last: Option<Rect> = ui.data(|d| d.get_temp(pop));
         let keep = last.is_some_and(|rect| {
             let near = rect.expand(8.0);
@@ -1323,6 +1328,11 @@ impl App {
         });
         if !(icon.hovered() || keep) {
             ui.data_mut(|d| d.remove::<Rect>(pop));
+            // the popup goes away during the gesture (released outside it, mouse moved off while
+            // typing): no release reaches the slider, so the gesture ends here
+            if let Some(rev) = running {
+                self.doc.lock().unwrap_or_else(|e| e.into_inner()).squash_since(rev);
+            }
             return;
         }
         let area = egui::Area::new(pop)
@@ -1335,21 +1345,20 @@ impl App {
                     let mut v = db;
                     let e = ui.horizontal(|ui| crate::widgets::Slider::new(&mut v, Track::VOLUME_DB).default(0.0).suffix(" dB").decimals(1).show(ui)).inner;
                     // revision before the drag: everything until the release is folded into one step
-                    let start = pop.with("rev");
                     if e.changed {
-                        if ui.data(|d| d.get_temp::<u64>(start)).is_none() {
-                            let rev = self.doc.lock().unwrap_or_else(|e| e.into_inner()).revision();
-                            ui.data_mut(|d| d.insert_temp(start, rev));
-                        }
+                        running.get_or_insert_with(|| self.doc.lock().unwrap_or_else(|e| e.into_inner()).revision());
                         self.apply(EditOp::SetTrackVolume { track, volume_db: v });
                     }
                     if e.commit {
-                        if let Some(rev) = ui.data_mut(|d| d.remove_temp::<u64>(start)) {
+                        if let Some(rev) = running.take() {
                             self.doc.lock().unwrap_or_else(|e| e.into_inner()).squash_since(rev);
                         }
                     }
                 });
             });
+        if let Some(rev) = running {
+            ui.data_mut(|d| d.insert_temp(gesture, (rev, pass)));
+        }
         ui.data_mut(|d| d.insert_temp(pop, area.response.rect));
     }
 
@@ -6367,5 +6376,62 @@ mod tests {
                 assert_eq!(n, 2, "inserted as without Alt: {case}");
             }
         }
+    }
+
+    /// Review finding: letting go of the track volume slider outside its popup (or moving off while
+    /// typing) left the drag as many undo steps and a start revision behind, with which a later volume
+    /// change folded every edit in between into its step. The gesture ends when the popup goes away.
+    #[test]
+    fn track_volume_gesture_ends_when_the_popup_goes_away() {
+        let mut app = crate::saving::tests::test_app();
+        let mut p = Project::new("Volume");
+        let t = Track::new(TrackKind::Audio);
+        let tid = t.id;
+        p.timeline.tracks.push(t);
+        app.set_doc(p);
+        let ctx = egui::Context::default();
+        let icon_rect = Rect::from_min_size(pos2(100.0, 400.0), vec2(20.0, 20.0));
+        let pop = egui::Id::new("speaker").with("volume");
+        let mut time = 0.0;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| -> Option<Rect> {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput { events, time: Some(time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 800.0))), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let icon = ui.interact(icon_rect, egui::Id::new("speaker"), Sense::click());
+                    let db = app.project.timeline.tracks.iter().find(|t| t.id == tid).unwrap().volume_db;
+                    app.track_volume_popup(ui, &icon, tid, db);
+                });
+            });
+            app.sync_project();
+            ctx.data(|d| d.get_temp::<Rect>(pop))
+        };
+        let mv = egui::Event::PointerMoved;
+        let button = |p: Pos2, pressed| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        let steps = |app: &App| app.doc.lock().unwrap().undo_entries().len();
+        let vol = |app: &App| app.project.timeline.tracks.iter().find(|t| t.id == tid).unwrap().volume_db;
+        frame(&mut app, vec![mv(icon_rect.center())]);
+        let popup = frame(&mut app, vec![mv(icon_rect.center())]).expect("the popup shows on hover");
+        // drag on the slider and let go far right of the popup
+        let at = pos2(popup.left() + 30.0, popup.center().y);
+        frame(&mut app, vec![mv(at)]);
+        frame(&mut app, vec![button(at, true)]);
+        for dx in [20.0, 40.0, 60.0] {
+            frame(&mut app, vec![mv(at + vec2(dx, 0.0))]);
+        }
+        let out = pos2(popup.right() + 150.0, popup.center().y);
+        frame(&mut app, vec![mv(out)]);
+        frame(&mut app, vec![button(out, false)]);
+        assert!(frame(&mut app, vec![]).is_none(), "the popup is gone");
+        assert_eq!(vol(&app), 12.0, "dragged to the end");
+        assert_eq!(steps(&app), 1, "one drag, one step");
+        // another edit, then a click on the slider: three steps, nothing folded together
+        app.apply(EditOp::AddTrack { kind: TrackKind::Text });
+        frame(&mut app, vec![mv(icon_rect.center())]);
+        frame(&mut app, vec![mv(at)]);
+        frame(&mut app, vec![button(at, true)]);
+        frame(&mut app, vec![button(at, false)]);
+        assert_ne!(vol(&app), 12.0, "the click set a value");
+        assert_eq!(steps(&app), 3);
     }
 }

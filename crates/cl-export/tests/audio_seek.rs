@@ -129,7 +129,8 @@ fn late_starting_audio_sits_at_its_time_in_every_window_and_the_export() {
 /// Processed audio deep in a clip jumps close to the window too (`audio_skip`), with a lead-in in which
 /// the filters settle: a tone whose level swells (so the compressor works all the time) through a
 /// compressor and through a long reverb. A window at 30 s and two windows joined at a seam (each with
-/// its own jump) match the same stretch read from the clip start. Limit as for plain clips (0.002 on a
+/// its own jump) match the same stretch read from the clip start. Loudness normalization after a loud
+/// part cannot jump: it is still read from the clip start. Limit as for plain clips (0.002 on a
 /// 0.25 tone, −42 dB): a filter that had not settled or a window shifted by even one sample of
 /// 440 Hz (about 0.01 rms) fails; a clean jump differs only by float rounding in the filters.
 #[test]
@@ -138,21 +139,27 @@ fn processed_clip_window_matches_the_render_from_the_clip_start() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let src = dir.path().join("swell.wav");
-    let expr = "0.25*(0.55+0.45*sin(2*PI*0.7*t))*sin(2*PI*440*t)";
-    let ok = cl_media::ffmpeg_command()
-        .unwrap()
-        .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc={expr}|{expr}:s=48000:d=40"), "-c:a", "pcm_f32le"])
-        .arg(&src)
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok);
-    let m = cl_media::probe(&src).unwrap();
+    let source = |name: &str, expr: &str| {
+        let src = dir.path().join(name);
+        let ok = cl_media::ffmpeg_command()
+            .unwrap()
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", &format!("aevalsrc={expr}|{expr}:s=48000:d=40"), "-c:a", "pcm_f32le"])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "{name}");
+        cl_media::probe(&src).unwrap()
+    };
+    let swell = source("swell.wav", "0.25*(0.55+0.45*sin(2*PI*0.7*t))*sin(2*PI*440*t)");
+    // loud for 15 s, then quiet: the loudness normalization's gain at 30 s depends on the loud part
+    // (a window with a lead-in of a few seconds came out 15 dB louder than the export)
+    let step = source("step.wav", "if(lt(t\\,15)\\,0.5\\,0.05)*(0.55+0.45*sin(2*PI*0.7*t))*sin(2*PI*440*t)");
     let rms = |a: &[f32], b: &[f32]| (a.iter().zip(b).map(|(x, y)| (x - y) as f64 * (x - y) as f64).sum::<f64>() / a.len().max(1) as f64).sqrt();
     let compressor = AudioFx { compress: 0.6, ..Default::default() };
     let reverb = AudioFx { reverb: 0.5, reverb_size: 1.0, reverb_predelay: 40.0, ..Default::default() };
-    for (what, fx) in [("compressor", compressor), ("reverb", reverb)] {
+    let normalize = AudioFx { normalize: true, ..Default::default() };
+    for (what, m, fx) in [("compressor", &swell, compressor), ("reverb", &swell, reverb), ("normalize", &step, normalize)] {
         let mut p = Project::new("t");
         let mut t = Track::new(TrackKind::Audio);
         let mut c = Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Audio }, Time::ZERO, Time(40_000_000));

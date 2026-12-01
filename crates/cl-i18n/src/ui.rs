@@ -124,15 +124,24 @@ pub fn tr(s: impl AsRef<str>) -> String {
 }
 
 /// Shortcuts as a Mac shows them: the command modifier (stored and written as „Ctrl“) is Cmd there,
-/// Alt is Option. Only names directly before a „+“ at the start of a word.
+/// Alt is Option. Only names directly before a „+“ at the start of a word, never inside quotes
+/// (“…” or „…“: names of the user's files and projects stay as they are).
 pub fn mac_key_names(s: &str) -> String {
     if !s.contains('+') {
         return s.to_string();
     }
     let mut out = String::with_capacity(s.len() + 8);
     let mut rest = s;
+    // closing quote while inside a quoted name
+    let mut quoted: Option<char> = None;
     'next: while let Some(c) = rest.chars().next() {
-        if out.chars().next_back().is_none_or(|p| !p.is_alphanumeric()) {
+        quoted = match (quoted, c) {
+            (Some(close), _) if c == close => None,
+            (None, '“') => Some('”'),
+            (None, '„') => Some('“'),
+            (q, _) => q,
+        };
+        if quoted.is_none() && out.chars().next_back().is_none_or(|p| !p.is_alphanumeric()) {
             for (from, to) in [("Ctrl+", "Cmd+"), ("Strg+", "Cmd+"), ("Alt+", "Option+")] {
                 if let Some(r) = rest.strip_prefix(from) {
                     out.push_str(to);
@@ -464,6 +473,9 @@ mod tests {
             ("Also: Ctrl+C / X / V copy · Alt+Shift+Z fits", "Also: Cmd+C / X / V copy · Option+Shift+Z fits"),
             ("Shift+click", "Shift+click"),
             ("Salt+Pepper", "Salt+Pepper"),
+            // review finding: user names in quotes stay as they are
+            ("Opening “Alt+J Remix.cutline” (Ctrl+O)", "Opening “Alt+J Remix.cutline” (Cmd+O)"),
+            ("„Ctrl+Z Tutorial.mp4“ wird geöffnet · Strg+O", "„Ctrl+Z Tutorial.mp4“ wird geöffnet · Cmd+O"),
             ("Ctrl", "Ctrl"),
             ("", ""),
         ] {

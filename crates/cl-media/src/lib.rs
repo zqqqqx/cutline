@@ -679,6 +679,17 @@ fn hw_failed(path: &Path) {
     hw_broken().insert(path.to_path_buf());
 }
 
+/// A hardware stream of this file gave no first frame in time. The first time only that stream goes
+/// to software (a deep seek in a long GOP can just be slow, and software is slower still there); the
+/// second time the file is remembered as failed for the session.
+fn hw_timed_out(path: &Path) {
+    static SLOW: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let first = SLOW.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf());
+    if !first {
+        hw_failed(path);
+    }
+}
+
 /// Did the hardware path fail for this file in this session?
 pub fn hw_decode_failed(path: &Path) -> bool {
     hw_broken().contains(path)
@@ -1130,7 +1141,7 @@ impl FrameStream {
                 let first_limit = if fake_hw(&path).is_some() { FAKE_HW_LIMIT } else { HW_TAKEOVER_MAX };
                 #[cfg(not(test))]
                 let first_limit = HW_TAKEOVER_MAX;
-                let mut fallback = false;
+                let (mut fallback, mut timed_out) = (false, false);
                 while !sh.stop.load(Ordering::Acquire) {
                     let catch = match (&sw, &hw) {
                         (Some(_), Some((_, h))) => Some(hw_catch_up(h, &mut hw_n, n)),
@@ -1180,9 +1191,9 @@ impl FrameStream {
                                 Some(b)
                             }
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                // alive but silent (unlike a process that ends: no frame there):
-                                // remember at once, so a reopen goes straight to software
-                                hw_failed(&path);
+                                // alive but silent (unlike a process that ends: no frame there)
+                                hw_timed_out(&path);
+                                timed_out = true;
                                 log::warn!(target: "playback", "hardware decoder gave no frame in {:.1} s: software takes over", first_limit.as_secs_f64());
                                 None
                             }
@@ -1207,7 +1218,8 @@ impl FrameStream {
                             Err(_) => break,
                         }
                     }
-                    if fallback && n == 0 && next.is_some() {
+                    // software after a timeout proves nothing about the decoder (see `hw_timed_out`)
+                    if fallback && !timed_out && n == 0 && next.is_some() {
                         hw_failed(&path);
                     }
                     let Some(buf) = next else { break };
@@ -1847,7 +1859,8 @@ mod tests {
     }
 
     /// A hardware decoder that stays alive without a first frame: software takes over after the
-    /// limit, and the file is remembered (the next stream goes straight to software).
+    /// limit. Review finding: one slow start marked the file for the whole session; now the first
+    /// timeout only moves that stream to software, the second one remembers the file.
     #[test]
     fn silent_hw_stream_falls_back_to_software() {
         if !test_tools() || hwaccel().is_none() {
@@ -1861,7 +1874,10 @@ mod tests {
         assert_eq!(frames.len(), 1, "a software frame arrives");
         assert!(!red(&frames[0]));
         assert_eq!((sw, from), (1, None));
-        assert!(hw_decode_failed(&clip));
+        assert!(!hw_decode_failed(&clip), "one slow start does not mark the file");
+        let (frames, sw, from) = fake_hw_stream(&clip, &["-re", "-f", "lavfi", "-i", "anullsrc", "-f", "null", "-"], 1);
+        assert_eq!((frames.len(), sw, from), (1, 1, None), "software again");
+        assert!(hw_decode_failed(&clip), "the second timeout remembers the file");
     }
 
     /// A hardware decoder that delivers its first frame in time keeps the stream: no software

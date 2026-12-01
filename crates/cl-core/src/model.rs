@@ -153,6 +153,8 @@ impl Project {
         // saved again by this version, the file may get fields an older one would drop
         p.schema_version = PROJECT_SCHEMA_VERSION;
         for t in &mut p.timeline.tracks {
+            // hand edits: into the range of `EditOp::SetTrackVolume` (+1000 dB crashed the AAC encoder)
+            t.volume_db = t.volume_db.clamp(*Track::VOLUME_DB.start(), *Track::VOLUME_DB.end());
             t.clips.retain_mut(Clip::sanitize_times);
             // the ops rely on clips sorted by start (binary search for free room)
             t.clips.sort_by_key(|c| c.start);

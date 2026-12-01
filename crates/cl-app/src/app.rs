@@ -325,7 +325,8 @@ pub struct App {
     /// Clip with a running edit in the inspector (preview, not yet in the history)
     pub live: Option<Clip>,
     /// Open color picker: the history revision its changes are folded into one step from
-    picker_rev: Option<u64>,
+    /// (revision the folded group starts from, revision seen in the last frame)
+    picker_rev: Option<(u64, u64)>,
     /// Space bar of this frame, intercepted before drawing (see [`hold_space`])
     held_keys: Vec<egui::Event>,
     /// Play key: tap or hold (fast playback), and which key is held
@@ -764,24 +765,27 @@ impl App {
         r
     }
 
-    /// Everything between opening a color picker and closing it is one undo step (each click
-    /// in the picker commits on its own). Call once per frame, after the UI.
+    /// Everything the color picker changes between opening and closing it is one undo step (each
+    /// click in the picker commits on its own). Other edits meanwhile (shortcuts, a timeline drag,
+    /// MCP) stay steps of their own and start a new fold. Call once per frame, after the UI.
     pub fn fold_picker_steps(&mut self, ctx: &egui::Context) {
         if !crate::widgets::color_picker_open(ctx) {
             self.picker_rev = None;
             return;
         }
+        let picked = crate::widgets::color_picker_changed(ctx);
         let mut doc = self.doc.lock().unwrap_or_else(|e| e.into_inner());
         let now = doc.revision();
-        match self.picker_rev {
-            Some(rev) if now > rev => {
-                doc.squash_since(rev);
-                // the folded step now stands for one change: the next one joins it
-                self.picker_rev = Some(now - 1);
-            }
-            Some(rev) if now == rev => {}
-            _ => self.picker_rev = Some(now),
-        }
+        // the new steps come from this frame's picker change only, all from the UI (an MCP edit may
+        // land in the same frame)
+        let own = |seen: u64| picked && doc.undo_entries().iter().rev().take((now - seen) as usize).all(|e| e.source == cl_core::OpSource::Ui);
+        self.picker_rev = match self.picker_rev {
+            Some((base, seen)) if now == seen => Some((base, seen)),
+            // squash_since refuses after an undo/redo in between (MCP): then start anew. The folded
+            // step stands for one change from then on: the next one joins it
+            Some((base, seen)) if now > seen && own(seen) && doc.squash_since(base) => Some((now - 1, now)),
+            _ => Some((now, now)),
+        };
     }
 
     pub fn undo(&mut self) {
@@ -5185,11 +5189,18 @@ fn extracting_two_audio_streams_keeps_both_audible() {
 }
 
 /// Window finding: picking a hue and then clicking the color field were two undo steps. Everything
-/// between opening a color picker and closing it is one step, for every caller of `color_button`.
+/// the picker changes between opening and closing it is one step, for every caller of `color_button`;
+/// other edits meanwhile (a shortcut, an undo from MCP) stay steps of their own.
 #[test]
 fn color_picker_changes_are_one_undo_step() {
     let mut app = crate::saving::tests::test_app();
-    app.set_doc(Project::new("Picker"));
+    let mut p = Project::new("Picker");
+    let mut t = Track::new(TrackKind::Text);
+    let text = Clip::new(ClipContent::Text(TextStyle::default()), Time::ZERO, Time::from_secs_f64(4.0));
+    let text_id = text.id;
+    t.clips.push(text);
+    p.timeline.tracks.push(t);
+    app.set_doc(p);
     let ctx = egui::Context::default();
     let click = |p: egui::Pos2| {
         vec![
@@ -5253,4 +5264,33 @@ fn color_picker_changes_are_one_undo_step() {
     app.apply(EditOp::SetSettings { settings: s });
     frame(&mut app, vec![]);
     assert_eq!(steps(&app), 1);
+
+    // review finding: an edit between two picker clicks (Ctrl+K while the picker is open) was folded
+    // into the colour step; now it stays its own step, and so does the click before it
+    let pick = |app: &mut App, p: egui::Pos2| {
+        let before = app.project.settings.platform.clone();
+        for e in click(p) {
+            frame(app, vec![e]);
+        }
+        frame(app, vec![]);
+        assert_ne!(app.project.settings.platform, before, "the click at {p:?} changes the color");
+    };
+    for e in click(button.center()) {
+        frame(&mut app, vec![e]);
+    }
+    assert!(frame(&mut app, vec![]).1, "the picker is open again");
+    pick(&mut app, button.max + vec2(60.0, 120.0));
+    app.apply(EditOp::SplitClip { clip: text_id, at: Time::from_secs_f64(2.0) });
+    frame(&mut app, vec![]);
+    pick(&mut app, button.max + vec2(200.0, 220.0));
+    let labels = |app: &App| app.doc.lock().unwrap().undo_entries().iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+    assert_eq!(steps(&app), 4, "snapping, click, split, click: {:?}", labels(&app));
+    // an undo from MCP (straight on the document) while the picker is open: the next click does not
+    // swallow the split, which is the newest step then
+    app.doc.lock().unwrap().undo().unwrap();
+    app.sync_project();
+    frame(&mut app, vec![]);
+    pick(&mut app, button.max + vec2(130.0, 170.0));
+    assert_eq!(steps(&app), 4, "{:?}", labels(&app));
+    assert_eq!(labels(&app)[2], "Split");
 }

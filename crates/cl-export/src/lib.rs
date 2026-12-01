@@ -1044,19 +1044,23 @@ pub fn missing_text(names: &[String]) -> String {
     }
 }
 
-/// Volume and speed into the ranges of editing (like `EditOp::SetVolume`/`SetSpeed`):
+/// Volume and speed into the ranges of editing (like `EditOp::SetVolume`/`SetSpeed`/`SetTrackVolume`):
 /// project files and MCP can contain more, +1000 dB or speed 0.001 crashed the
 /// AAC encoder.
 /// If everything is already within the ranges, no copy (audio start of the preview on every edit).
 fn in_edit_ranges(p: &Project) -> std::borrow::Cow<'_, Project> {
     let db = |v: f32| (-60.0..=20.0).contains(&v);
-    let ok = p.timeline.tracks.iter().flat_map(|t| t.clips.iter()).all(|c| {
-        db(c.volume_db) && (0.1..=100.0).contains(&c.speed) && c.keyframes.0.get(&Prop::Volume).is_none_or(|v| v.iter().all(|k| db(k.v)))
-    });
+    let ok = p.timeline.tracks.iter().all(|t| Track::VOLUME_DB.contains(&t.volume_db))
+        && p.timeline.tracks.iter().flat_map(|t| t.clips.iter()).all(|c| {
+            db(c.volume_db) && (0.1..=100.0).contains(&c.speed) && c.keyframes.0.get(&Prop::Volume).is_none_or(|v| v.iter().all(|k| db(k.v)))
+        });
     if ok {
         return std::borrow::Cow::Borrowed(p);
     }
     let mut p = p.clone();
+    for t in &mut p.timeline.tracks {
+        t.volume_db = t.volume_db.clamp(*Track::VOLUME_DB.start(), *Track::VOLUME_DB.end());
+    }
     for c in p.timeline.tracks.iter_mut().flat_map(|t| t.clips.iter_mut()) {
         c.volume_db = c.volume_db.clamp(-60.0, 20.0);
         c.speed = c.speed.clamp(0.1, 100.0);
@@ -4779,11 +4783,13 @@ mod tests {
             AudioFx { compress: 0.5, ..Default::default() },
             AudioFx { denoise: 0.5, ..Default::default() },
             AudioFx { voice_isolate: true, ..Default::default() },
-            AudioFx { normalize: true, declick: true, ..Default::default() },
+            AudioFx { declick: true, ..Default::default() },
             AudioFx { filter: Some("podcast".into()), ..Default::default() },
         ] {
             assert_eq!(lead(a.clone()), Some(8.0), "{a:?}");
         }
+        // loudness normalization follows the whole clip before the window: no jump
+        assert_eq!(lead(AudioFx { normalize: true, ..Default::default() }), None);
         let room = AudioFx { reverb: 0.5, reverb_size: 1.0, reverb_predelay: 40.0, ..Default::default() };
         let tail = cl_fx::audio::reverb_tail(&room);
         assert!((lead(room).unwrap() - (tail + 0.04 + 1.0)).abs() < 1e-9);
@@ -4923,6 +4929,12 @@ mod tests {
         let q = in_edit_ranges(&p);
         assert!(matches!(q, std::borrow::Cow::Owned(_)));
         assert_eq!(q.timeline.tracks[0].clips[0].volume_db, 20.0);
+        // likewise the track volume (review finding: only the edit op clamped it)
+        p.timeline.tracks[0].clips[0].volume_db = 6.0;
+        p.timeline.tracks[0].volume_db = 1000.0;
+        let q = in_edit_ranges(&p);
+        assert!(matches!(q, std::borrow::Cow::Owned(_)));
+        assert_eq!(q.timeline.tracks[0].volume_db, 12.0);
     }
 
     /// Only "driver too old" counts – no card, missing library or other errors don't.

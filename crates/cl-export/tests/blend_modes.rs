@@ -139,3 +139,40 @@ fn blend_modes_export_as_the_formula() {
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
+
+/// Review finding: in a transparent export a blended clip over empty area kept the alpha below (0) and
+/// vanished. Without a backdrop it now shows as with Normal: opaque, in its own colours; around it the
+/// frame stays transparent.
+#[test]
+fn blended_clip_over_empty_area_stays_in_a_transparent_export() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut bad = Vec::new();
+    for m in [Blend::Multiply, Blend::Screen, Blend::Add, Blend::Darken, Blend::Lighten] {
+        let mut p = project(m);
+        p.timeline.tracks.remove(0);
+        let mut s = ExportSettings::from_project(&p);
+        (s.format, s.codec, s.transparent) = (cl_export::Format::Mov, cl_export::Codec::ProRes, true);
+        assert!(s.alpha());
+        let out = dir.path().join(format!("{m:?}.mov"));
+        let job = build(&p, &s, &no_fonts, &out).unwrap();
+        run(&job, Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        let o = cl_media::ffmpeg_command().unwrap().args(["-v", "error", "-nostdin", "-i"]).arg(&out).args(["-fps_mode", "passthrough", "-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgba", "-f", "rawvideo", "-"]).output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let px = |n: usize, x: u32, y: u32| {
+            let i = n * (W * H * 4) as usize + ((y * W + x) * 4) as usize;
+            [o.stdout[i], o.stdout[i + 1], o.stdout[i + 2], o.stdout[i + 3]]
+        };
+        // frame 22: the opaque clip; its centre in its own colour, the corner empty
+        let (centre, corner) = (px(22, W / 2, H / 2), px(22, 4, 4));
+        if centre[3] < 250 || (0..3).any(|k| (centre[k] as f32 - TOP[k] as f32).abs() > TOL) {
+            bad.push(format!("{m:?}: centre {centre:?}, want {TOP:?} opaque"));
+        }
+        if corner[3] > 5 {
+            bad.push(format!("{m:?}: corner {corner:?} not transparent"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
