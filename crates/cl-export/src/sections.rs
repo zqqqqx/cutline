@@ -71,7 +71,9 @@ pub(crate) fn units(p: &Project, start: Time, end: Time, video: bool, audio: boo
         }
     }
     if audio {
-        v.extend(graph::audible_clips(p, start, end).map(|(c, m)| Unit { start: c.start, end: c.end(), inputs: 1, chars: input_len(m), audio: true }));
+        // a reverb tail keeps the input open after the clip end (`audible_clips` takes it in)
+        let tail = |c: &Clip| Time::from_secs_f64(cl_fx::audio::reverb_tail(&c.audio));
+        v.extend(graph::audible_clips(p, start, end).map(|(c, m)| Unit { start: c.start, end: c.end() + tail(c), inputs: 1, chars: input_len(m), audio: true }));
     }
     v.sort_by_key(|u| (u.start, u.end));
     v
@@ -377,6 +379,30 @@ mod tests {
             assert!(i <= MAX_INPUTS && c + base <= MAX_CMD, "{i} {c}");
         }
         assert!(p.len() >= 1875 / MAX_INPUTS, "{}", p.len());
+    }
+
+    /// An audio clip with reverb costs its input until the tail ends, as the audio graph includes it.
+    #[test]
+    fn reverb_tail_counts_in_the_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.wav");
+        std::fs::write(&path, b"x").unwrap();
+        let m = MediaRef { id: MediaId::new(), path, kind: MediaKind::Audio, duration: s(60.0), width: 0, height: 0, fps: None, has_audio: true, audio_streams: 1, video_codec: None, audio_codec: None, has_alpha: false };
+        let mut p = Project::new("Reverb");
+        p.media.push(m.clone());
+        let mut tr = Track::new(TrackKind::Audio);
+        let mut c = Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Audio }, s(0.0), s(5.0));
+        c.audio.reverb = 0.5;
+        c.audio.reverb_size = 1.0;
+        tr.clips.push(c.clone());
+        p.timeline.tracks.push(tr);
+        let tail = cl_fx::audio::reverb_tail(&c.audio);
+        assert!(tail > 0.5, "{tail}");
+        let us = units(&p, s(0.0), s(10.0), false, true);
+        assert_eq!(us.len(), 1);
+        assert_eq!(us[0].end, s(5.0) + s(tail));
+        // a section after the clip end but inside the tail still counts its input
+        assert_eq!(cost(&us, s(5.1), s(6.0)).0, 1);
     }
 
     #[test]

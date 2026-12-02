@@ -1335,10 +1335,7 @@ fn dissolve_compound(p: &mut Project, clip: ClipId) -> Result<OpOutput> {
     let used = p.timelines().flat_map(|tl| tl.tracks.iter().flat_map(|t| &t.clips)).any(|x| matches!(x.content, ClipContent::Media { media, .. } if media == seq.media));
     if used {
         // the clips come out a second time: their groups are their own, not shared with the other copy
-        let mut fresh = std::collections::HashMap::new();
-        for g in tmp.timeline.tracks.iter_mut().flat_map(|t| &mut t.clips).filter_map(|c| c.group.as_mut()) {
-            *g = *fresh.entry(*g).or_insert_with(|| uuid::Uuid::new_v4().as_u64_pair().0);
-        }
+        crate::paste::fresh_groups(tmp.timeline.tracks.iter_mut().flat_map(|t| &mut t.clips));
     }
     let (home_kind, home_name) = (p.timeline.tracks[ti].kind, p.timeline.tracks[ti].name.clone());
     // the inner main track (else the first that fits and is named alike: a caption track stays one)

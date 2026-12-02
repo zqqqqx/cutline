@@ -21,6 +21,46 @@
 
 **Behoben**
 
+## 0.27.1 – 2026-12-02
+
+### English
+
+**Fixed**
+- **Nudging with Alt+arrow keys.** Clips stay exactly on the frames, so repeated nudges no longer leave a black frame at a cut or move a clip to a new track.
+- **Pasted and duplicated groups.** Copies of grouped clips form a group of their own, so clicking, moving or ungrouping a copy no longer affects the originals.
+- **Rolling next to a reversed clip.** Moving the cut with Alt+drag keeps the picture of a reversed clip and only adds or removes frames at the cut.
+- **Locked tracks in the selection.** Delete, V, speed, flip, the volume and fade handles and Alt+arrow keys now change the clips on unlocked tracks and leave the locked ones alone, instead of doing nothing.
+- **Esc while dragging.** Esc now also cancels a roll, a slip and a fade or volume drag.
+- **Importing subtitles.** An imported SRT or VTT file becomes a real caption track that the Captions panel, "Style for all", "Split again" and "Translate captions" work on, and one undo removes it. Overlapping cues no longer create one new track each: a cue ends where the next one starts. Tags like italics or colors, missing blank lines between cues and UTF-16 files are handled, and cues without length are skipped and counted in the message.
+- **"Split again".** On a locked caption track it now refuses instead of adding a second set of captions, one undo brings the old captions back, and a hidden caption track stays hidden.
+- **Subtitle files and disabled captions.** Captions switched off with V are no longer written to SRT or VTT files.
+- **Typing times.** Start, Duration and Source from accept the format they show (0:04.19 is 4 seconds and 19 frames), timecodes, a decimal comma, frames like 12f and steps like +12f.
+- **Keyframes.** A keyframe set after pausing lands on the frame shown, not between two frames. With the playhead outside the clip, keyframed values and the keyframe button are grayed out instead of writing an invisible key at the clip's end or over its first key.
+- **Sliders while the selection changes.** A slider drag stays with the clip it started on when another clip gets selected mid-drag, for example by a finished download or Ctrl+A.
+- **Settings with two windows.** A second Cutline window no longer undoes settings and recent projects changed in the first one.
+- **Damaged settings.** One wrong value in the settings file now only resets that value, a file that is briefly locked is no longer replaced by the defaults, and a broken file is kept as a copy.
+- **Long exports in sections.** Trails and motion blur no longer restart at a section border, videos with a variable frame rate (phone footage) no longer jump by a frame there, and long still images and sped-up clips are no longer rendered again from their start in every section, so such exports finish faster. Clips with reverb are counted until their echo ends when the sections are planned.
+- **Small fixes.** Esc in the project name field keeps the old name, and hand-edited values for the quick actions are kept within their sliders' ranges.
+
+### Deutsch
+
+**Behoben**
+- **Verschieben mit Alt+Pfeiltasten.** Clips bleiben genau auf den Bildern, wiederholtes Verschieben hinterlässt kein schwarzes Bild mehr an einem Schnitt und schiebt keinen Clip mehr auf eine neue Spur.
+- **Eingefügte und duplizierte Gruppen.** Kopien gruppierter Clips bilden eine eigene Gruppe, ein Klick, Verschieben oder Aufheben der Gruppe bei einer Kopie betrifft die Originale nicht mehr.
+- **Rollen neben einem rückwärts laufenden Clip.** Das Verschieben des Schnitts mit Alt+Ziehen behält das Bild eines rückwärts laufenden Clips und fügt nur am Schnitt Bilder hinzu oder nimmt sie weg.
+- **Gesperrte Spuren in der Auswahl.** Löschen, V, Geschwindigkeit, Spiegeln, die Lautstärke- und Blendengriffe und Alt+Pfeiltasten ändern jetzt die Clips auf nicht gesperrten Spuren und lassen die gesperrten unberührt, statt nichts zu tun.
+- **Esc beim Ziehen.** Esc bricht jetzt auch Rollen, Slip und das Ziehen von Blende oder Lautstärke ab.
+- **Untertitel importieren.** Eine importierte SRT- oder VTT-Datei wird eine echte Untertitelspur, mit der Untertitel-Liste, „Stil auf alle“, „Neu aufteilen“ und „Untertitel übersetzen“ arbeiten, und ein Rückgängig entfernt sie. Überlappende Einträge legen nicht mehr je eine neue Spur an: ein Eintrag endet, wo der nächste beginnt. Formatierungen wie Kursiv oder Farben, fehlende Leerzeilen zwischen Einträgen und UTF-16-Dateien werden verarbeitet, Einträge ohne Länge übersprungen und in der Meldung gezählt.
+- **„Neu aufteilen“.** Auf einer gesperrten Untertitelspur lehnt es jetzt ab, statt einen zweiten Satz Untertitel anzulegen, ein Rückgängig bringt die alten Untertitel zurück, und eine ausgeblendete Untertitelspur bleibt ausgeblendet.
+- **Untertiteldateien und ausgeschaltete Untertitel.** Mit V ausgeschaltete Untertitel werden nicht mehr in SRT- oder VTT-Dateien geschrieben.
+- **Zeiten eintippen.** Start, Dauer und Quelle ab nehmen das Format an, das sie zeigen (0:04,19 sind 4 Sekunden und 19 Bilder), dazu Timecodes, Dezimalkomma, Bilder wie 12f und Schritte wie +12f.
+- **Keyframes.** Ein Keyframe nach dem Anhalten liegt auf dem gezeigten Bild statt zwischen zwei Bildern. Steht der Abspielkopf außerhalb des Clips, sind Werte mit Keyframes und die Keyframe-Raute ausgegraut, statt einen unsichtbaren Keyframe am Clipende oder über den ersten zu schreiben.
+- **Regler bei wechselnder Auswahl.** Ein gezogener Regler bleibt beim Clip, auf dem er begann, wenn mitten im Ziehen ein anderer Clip ausgewählt wird, etwa durch einen fertigen Download oder Strg+A.
+- **Einstellungen mit zwei Fenstern.** Ein zweites Cutline-Fenster macht im ersten geänderte Einstellungen und zuletzt geöffnete Projekte nicht mehr rückgängig.
+- **Beschädigte Einstellungen.** Ein falscher Wert in der Einstellungsdatei setzt nur noch diesen Wert zurück, eine kurz gesperrte Datei wird nicht mehr durch die Standardwerte ersetzt, und eine kaputte Datei bleibt als Kopie erhalten.
+- **Lange Exporte in Abschnitten.** Nachzieher und Bewegungsunschärfe beginnen an einer Abschnittsgrenze nicht mehr von vorn, Videos mit variabler Bildrate (Handyvideos) springen dort nicht mehr um ein Bild, und lange Standbilder und beschleunigte Clips werden nicht mehr in jedem Abschnitt von ihrem Anfang an berechnet, solche Exporte sind dadurch schneller fertig. Clips mit Hall zählen bei der Planung der Abschnitte, bis ihr Nachhall endet.
+- **Kleine Korrekturen.** Esc im Feld für den Projektnamen behält den alten Namen, und von Hand geänderte Werte der Schnellaktionen bleiben in den Bereichen ihrer Regler.
+
 ## 0.27.0 – 2026-12-02
 
 ### English

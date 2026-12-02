@@ -297,27 +297,79 @@ pub(crate) fn audio_skip(c: &Clip, start: Time, settle: bool) -> f64 {
     }
 }
 
-/// [`lead_skip`] for the picture: rounded down to a common multiple of source frame, project frame
-/// and 1 µs. Only then does the jump hit a source frame (same timestamps as from the clip start) and the
-/// project's frame grid (`fps` picks the same frames); whole seconds aren't enough at 29.97 fps.
-/// Without a known source rate no jump.
+/// [`lead_skip`] for the picture (clip time): rounded down to a common multiple of project frame and
+/// 1 µs whose source offset (`skip · speed`) is a multiple of source frame and 1 µs. Only then does
+/// the jump hit a source frame (same timestamps as from the clip start) and the project's frame grid
+/// (`fps` picks the same frames); whole seconds aren't enough at 29.97 fps. A constant speed jumps
+/// too (only time on the source side scales). Without a known source rate no jump.
 pub(crate) fn video_skip(c: &Clip, src: Option<Rational>, project: Rational, start: Time) -> f64 {
     fn gcd(a: u128, b: u128) -> u128 {
         if b == 0 { a } else { gcd(b, a % b) }
     }
-    let skip = lead_skip(c, start);
+    let constant = c.speed > 0.0 && !c.fx.reverse && c.fx.speed_curve.is_none() && !c.fx.smooth_slowmo && c.fx.cutout.is_none() && c.fx.person.is_none();
+    let skip = if constant { skip_with_lead(c, start, 1.0) } else { lead_skip(c, start) };
     let Some(src) = src.filter(|r| r.num > 0 && r.den > 0 && skip > 0.0) else {
         return 0.0;
     };
-    // frame duration den/num reduced; lcm of fractions = lcm of numerators / gcd of denominators
-    let reduced = |r: Rational| {
-        let g = gcd(r.num as u128, r.den.max(1) as u128).max(1);
-        (r.den.max(1) as u128 / g, r.num.max(1) as u128 / g)
+    // fraction n/d reduced; lcm of fractions = lcm of numerators / gcd of denominators
+    let red = |n: u128, d: u128| {
+        let g = gcd(n, d).max(1);
+        (n / g, d / g)
     };
-    let ((ds, ns), (dp, np)) = (reduced(src), reduced(project));
-    let step_us = ds / gcd(ds, dp) * dp * 1_000_000 / gcd(gcd(ns, np), 1_000_000);
+    // speed as the graph writes it (`speed_setpts`: 5 decimals)
+    let (pn, pd) = red((c.speed as f64 * 1e5).round() as u128, 100_000);
+    let (sn, sd) = (src.num as u128, src.den as u128);
+    let (qn, qd) = (project.num.max(1) as u128, project.den.max(1) as u128);
+    // project frame, 1 µs, source frame / speed, 1 µs / speed (in seconds)
+    let parts = [red(qd, qn), (1, 1_000_000), red(sd * pd, sn * pn), red(pd, 1_000_000 * pn)];
+    let (num, den) = parts.iter().fold((1, 0), |(n, d), &(a, b)| (n / gcd(n, a) * a, gcd(d, b)));
+    let step_us = num * 1_000_000 / den;
     let skip_us = (skip * 1e6) as u128;
     (skip_us / step_us * step_us) as f64 / 1e6
+}
+
+/// Speed as the graph writes it ([`speed_setpts`]: 5 decimals).
+fn graph_speed(c: &Clip) -> f64 {
+    (c.speed as f64 * 1e5).round() / 1e5
+}
+
+/// Distance from `seg_in` to the first source frame at or after it on the frame grid of `fps`. A clip
+/// decoded from `seg_in` shows that frame at clip time 0; a jump keeps that offset instead of
+/// taking the gap at its own seek point (variable frame rate: a late frame there shifted the rest).
+fn grid_gap(seg_in: Time, fps: Rational) -> f64 {
+    let (n, d) = (fps.num.max(1) as i128, fps.den.max(1) as i128);
+    let us = seg_in.0.max(0) as i128;
+    let k = (us * n + d * 1_000_000 - 1) / (d * 1_000_000);
+    (k * d) as f64 / n as f64 - us as f64 / 1e6
+}
+
+/// Longest lead-in a section renders before its start for effect elements with memory.
+const MEMORY_LEAD: Time = Time(1_000_000);
+
+/// Lead-in a section starting at `a` renders (and drops) before its start, so that effect and
+/// filter elements with memory across frames ([`fx_has_memory`]: Trails, motion blur …) running
+/// through `a` have the frames before it as in a single pass: up to [`MEMORY_LEAD`], a multiple of
+/// `step`, never before `from` (the export start).
+/// shortcut: exact for memories up to 1 s (`tmix`, `tblend`, `deflicker`); unbounded ones (`lagfun`,
+/// temporal noise, frame counters) only settle; render from the element start if that shows
+pub(crate) fn memory_lead(p: &Project, a: Time, from: Time, step: Time) -> Time {
+    let need = p
+        .timeline
+        .tracks
+        .iter()
+        .filter(|t| !t.hidden && matches!(t.kind, TrackKind::Effect | TrackKind::Filter))
+        .flat_map(|t| t.clips.iter())
+        .filter(|c| !c.disabled && c.start < a && c.end() > a)
+        .filter(|c| match &c.content {
+            ClipContent::Effect(r) => fx_has_memory(&ClipFx { effects: vec![r.clone()], ..Default::default() }),
+            ClipContent::Filter(r) => fx_has_memory(&ClipFx { filter: Some(r.clone()), ..Default::default() }),
+            _ => false,
+        })
+        .map(|c| (a - c.start).min(MEMORY_LEAD))
+        .max()
+        .unwrap_or(Time::ZERO);
+    let step = step.0.max(1);
+    Time(((need.0 + step - 1) / step * step).min(a.0 - from.0).max(0))
 }
 
 /// Does the clip's effect chain have filters with memory ([`STATEFUL`])?
@@ -354,6 +406,10 @@ fn media_sprite(ctx: &mut Ctx, c: &Clip, m: &MediaRef, image: bool, skip: f64) -
     // animated image (GIF/APNG): play once and hold the last frame, or loop;
     // only still-image readers know `-loop 1`
     let anim = if image { cl_media::animation(&m.path) } else { None };
+    // an animation plays from its first frame: no jump
+    let skip = if anim.is_some() { 0.0 } else { skip };
+    // the jump in source time (constant speed: `skip` is clip time)
+    let src_skip = if image { 0.0 } else { skip * graph_speed(c) };
     let i = if image {
         let looping: &[&str] = match &anim {
             None => &["-loop", "1"],
@@ -362,7 +418,7 @@ fn media_sprite(ctx: &mut Ctx, c: &Clip, m: &MediaRef, image: bool, skip: f64) -
         };
         ctx.input(looping.iter().map(|s| s.to_string()).chain([
             "-t".into(),
-            f(dur + 0.1),
+            f(dur + 0.1 - skip),
             "-i".into(),
             path,
         ]).collect())
@@ -370,9 +426,9 @@ fn media_sprite(ctx: &mut Ctx, c: &Clip, m: &MediaRef, image: bool, skip: f64) -
         let (seg_in, _) = source_segment(c);
         ctx.input(cl_media::decoder_args(&m.path).into_iter().map(String::from).chain([
             "-ss".into(),
-            f(seg_in.as_secs_f64() + skip),
+            f(seg_in.as_secs_f64() + src_skip),
             "-t".into(),
-            f((seg_len.as_secs_f64() - skip).max(0.04)),
+            f((seg_len.as_secs_f64() - src_skip).max(0.04)),
             "-i".into(),
             path,
         ]).collect())
@@ -381,8 +437,13 @@ fn media_sprite(ctx: &mut Ctx, c: &Clip, m: &MediaRef, image: bool, skip: f64) -
     let fit = (w as f64 / m.width.max(1) as f64).min(h as f64 / m.height.max(1) as f64);
     let bw = ((m.width as f64 * fit).round() as u32).max(2) & !1;
     let bh = ((m.height as f64 * fit).round() as u32).max(2) & !1;
-    // skipped start: timestamps stay clip time (animations, keyframes, effects)
-    let mut pre = vec![if skip > 0.0 { format!("setpts=PTS-STARTPTS+round({}/TB)", f(skip)) } else { "setpts=PTS-STARTPTS".to_string() }];
+    // skipped start: timestamps stay clip time (animations, keyframes, effects); a video keeps the
+    // gap from the in point to its first frame (`grid_gap`), not the one at its seek point
+    let mut pre = vec![match (skip > 0.0, m.fps) {
+        (true, Some(r)) if !image => format!("setpts=PTS+round({}/TB)", f(src_skip - grid_gap(source_segment(c).0, r))),
+        (true, _) => format!("setpts=PTS-STARTPTS+round({}/TB)", f(skip)),
+        _ => "setpts=PTS-STARTPTS".to_string(),
+    }];
     if !image {
         if c.fx.reverse {
             pre.push("reverse".into());
@@ -394,6 +455,8 @@ fn media_sprite(ctx: &mut Ctx, c: &Clip, m: &MediaRef, image: bool, skip: f64) -
             seg_len.as_secs_f64(),
             dur,
         );
+        // after a jump the source offset stays in the timestamps (`STARTPTS` would drop it)
+        let sp = if skip > 0.0 { sp.replace("(PTS-STARTPTS)", "PTS") } else { sp };
         if !sp.is_empty() {
             pre.push(sp);
         }
@@ -1436,16 +1499,14 @@ pub(crate) fn video_part(ctx: &mut Ctx, p: &Project, end: Time, dur: Time) -> Re
                 transition_chain(ctx, &proj, &group)?
             } else {
                 let c = group[0];
-                let video = matches!(c.content, ClipContent::Media { kind: MediaKind::Video, .. });
-                let skip = if ctx.lead && video && !fx_has_memory(&c.fx) {
-                    let src = match &c.content {
-                        ClipContent::Media { media, .. } => proj.media(*media).and_then(|m| m.fps),
-                        _ => None,
-                    };
-                    video_skip(c, src, Rational::parse(&ctx.fps).unwrap_or(Rational::new(30, 1)), ctx.start)
-                } else {
-                    0.0
+                let prj = Rational::parse(&ctx.fps).unwrap_or(Rational::new(30, 1));
+                // a still image is the same on every frame: only the project grid counts
+                let src = match &c.content {
+                    ClipContent::Media { media, kind: MediaKind::Video } => proj.media(*media).and_then(|m| m.fps),
+                    ClipContent::Media { kind: MediaKind::Image, .. } => Some(prj),
+                    _ => None,
                 };
+                let skip = if ctx.lead && src.is_some() && !fx_has_memory(&c.fx) { video_skip(c, src, prj, ctx.start) } else { 0.0 };
                 sprite_for(ctx, &proj, c, skip)?
             };
             let Some(sp) = sprite else { continue };

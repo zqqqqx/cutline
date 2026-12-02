@@ -960,6 +960,17 @@ impl App {
         }
         v
     }
+    /// The selection without clips on locked tracks (Ctrl+A and the marquee select them too, and one
+    /// fails a whole batch) – unless nothing else is left, then the error says why nothing happens.
+    pub fn editable_selection(&self) -> Vec<ClipId> {
+        let sel = self.selection();
+        let open: Vec<ClipId> = sel.iter().copied().filter(|c| self.project.find_clip(*c).is_some_and(|(t, _)| !t.locked)).collect();
+        if open.is_empty() {
+            sel
+        } else {
+            open
+        }
+    }
     pub fn is_selected(&self, c: ClipId) -> bool {
         self.selected == Some(c) || self.sel_extra.contains(&c)
     }
@@ -989,6 +1000,8 @@ impl App {
         self.selected_transition = None;
     }
     pub fn select_all(&mut self) {
+        // a running inspector drag belongs to the clips selected so far
+        self.commit_live();
         let all: Vec<ClipId> = self
             .project
             .timeline
@@ -1037,14 +1050,25 @@ impl App {
         }
     }
 
-    /// Clip time (relative to the clip start) of the playhead, limited to the clip.
+    /// Clip time (relative to the clip start) of the playhead on the frame grid, limited to the clip.
     pub fn rel_time(&self, c: &Clip) -> Time {
-        Time((self.playhead - c.start).0.clamp(0, c.duration.0.max(0)))
+        let at = self.playhead.snap_to_frame(self.project.settings.fps);
+        Time((at - c.start).0.clamp(0, c.duration.0.max(0)))
     }
 
-    /// Set a property: with keyframes → keyframe at the playhead, otherwise base value.
+    /// Does the clip show at the playhead's frame? Only then may keyframes be set or changed.
+    pub fn playhead_in(&self, c: &Clip) -> bool {
+        let at = self.playhead.snap_to_frame(self.project.settings.fps);
+        at >= c.start && at < c.start + c.duration
+    }
+
+    /// Set a property: with keyframes → keyframe at the playhead, otherwise base value. Keyed
+    /// properties stay unchanged while the playhead is outside the clip.
     pub fn set_prop(&self, c: &mut Clip, p: Prop, v: f32) {
         if !c.keyframes.get(p).is_empty() {
+            if !self.playhead_in(c) {
+                return;
+            }
             let t = self.rel_time(c);
             c.keyframes.set(p, t, v);
             return;
@@ -1066,7 +1090,7 @@ impl App {
 
     /// Set/remove a keyframe at the playhead.
     pub fn toggle_keyframe(&mut self, id: ClipId, props: &[Prop]) {
-        let Some(mut c) = self.clip_view(id) else {
+        let Some(mut c) = self.clip_view(id).filter(|c| self.playhead_in(c)) else {
             return;
         };
         let t = self.rel_time(&c);
@@ -1922,7 +1946,7 @@ impl App {
             });
             return;
         }
-        let sel = self.selection();
+        let sel = self.editable_selection();
         if sel.is_empty() {
             return;
         }
@@ -2057,19 +2081,19 @@ impl App {
     }
 
     pub fn duplicate_selection(&mut self) {
-        let clips: Vec<(TrackId, Clip)> = self
+        let mut clips: Vec<(TrackId, Clip)> = self
             .selection()
             .iter()
             .filter_map(|c| self.project.find_clip(*c).map(|(t, c)| (t.id, c.clone())))
             .collect();
+        cl_core::fresh_groups(clips.iter_mut().map(|(_, c)| c));
         let ops: Vec<EditOp> = clips
-            .iter()
-            .map(|(t, c)| {
-                let mut n = c.clone();
+            .into_iter()
+            .map(|(t, mut n)| {
                 n.id = ClipId::new();
-                n.start = c.end();
+                n.start = n.end();
                 EditOp::AddClip {
-                    track: Some(*t),
+                    track: Some(t),
                     clip: n,
                 }
             })
@@ -2080,7 +2104,7 @@ impl App {
     }
 
     pub fn toggle_disabled(&mut self) {
-        let sel = self.selection();
+        let sel = self.editable_selection();
         let any_enabled = sel
             .iter()
             .any(|c| self.project.find_clip(*c).is_some_and(|(_, c)| !c.disabled));
@@ -2234,7 +2258,7 @@ impl App {
     pub fn modify_selection(&mut self, f: impl Fn(&mut Clip)) {
         self.commit_live();
         let ops: Vec<EditOp> = self
-            .selection()
+            .editable_selection()
             .iter()
             .filter_map(|id| self.project.find_clip(*id).map(|(_, c)| c.clone()))
             .map(|mut c| {
@@ -2247,7 +2271,7 @@ impl App {
 
     pub fn set_speed_selection(&mut self, speed: f32) {
         let ops = self
-            .selection()
+            .editable_selection()
             .iter()
             .map(|c| EditOp::SetSpeed { clip: *c, speed })
             .collect();
@@ -5108,6 +5132,67 @@ fn cut_left_and_right_skip_locked_tracks() {
         app.undo();
         app.sync_project();
         assert_eq!(spans(&app), vec![full; 3], "one undo restores all (left {left})");
+    }
+}
+
+/// Duplicating a grouped pair: the copies form a group of their own (before: they joined the
+/// originals' group, so a click on a copy also selected and moved the originals)
+#[test]
+fn duplicated_groups_get_their_own_id() {
+    let mut app = crate::saving::tests::test_app();
+    let t = Time::from_secs_f64;
+    let mut p = Project::new("Dup");
+    for _ in 0..2 {
+        let mut tr = cl_core::Track::new(cl_core::TrackKind::Text);
+        let mut c = Clip::new(ClipContent::Text(cl_core::TextStyle::default()), t(0.0), t(1.0));
+        c.group = Some(7);
+        tr.clips.push(c);
+        p.timeline.tracks.push(tr);
+    }
+    app.set_doc(p);
+    app.select_all();
+    app.duplicate_selection();
+    let groups: Vec<Option<u64>> = app.project.timeline.tracks.iter().flat_map(|t| &t.clips).map(|c| c.group).collect();
+    assert_eq!(groups.len(), 4);
+    let copies: Vec<Option<u64>> = groups.iter().copied().filter(|g| *g != Some(7)).collect();
+    assert_eq!(copies.len(), 2, "the originals keep their group, the copies get another");
+    assert!(copies[0].is_some() && copies[0] == copies[1], "the copies stay grouped with each other");
+}
+
+/// Ctrl+A with one locked track, then Del, V, speed, a quick change or Alt+→: the unlocked clips
+/// change, the locked one stays (before: the batch failed on it and nothing changed)
+#[test]
+fn selection_actions_skip_locked_tracks() {
+    let mut app = crate::saving::tests::test_app();
+    let t = Time::from_secs_f64;
+    let mut p = Project::new("Locked");
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        let mut tr = cl_core::Track::new(cl_core::TrackKind::Text);
+        tr.locked = i == 1;
+        let c = Clip::new(ClipContent::Text(cl_core::TextStyle::default()), t(1.0), t(4.0));
+        ids.push(c.id);
+        tr.clips.push(c);
+        p.timeline.tracks.push(tr);
+    }
+    app.set_doc(p);
+    let before: Vec<Clip> = ids.iter().map(|id| app.project.find_clip(*id).unwrap().1.clone()).collect();
+    let actions: [(&str, fn(&mut App)); 5] = [
+        ("delete", |a| a.delete_selected()),
+        ("disable", |a| a.toggle_disabled()),
+        ("speed", |a| a.set_speed_selection(2.0)),
+        ("modify", |a| a.modify_selection(|c| c.opacity = 0.5)),
+        ("nudge", |a| a.nudge(1)),
+    ];
+    for (name, act) in actions {
+        app.select_all();
+        act(&mut app);
+        app.sync_project();
+        let now: Vec<Option<Clip>> = ids.iter().map(|id| app.project.find_clip(*id).map(|(_, c)| c.clone())).collect();
+        assert_eq!(now[1].as_ref(), Some(&before[1]), "{name}: the locked clip stays");
+        assert!(now[0].as_ref() != Some(&before[0]) && now[2].as_ref() != Some(&before[2]), "{name}: the others change");
+        app.undo();
+        app.sync_project();
     }
 }
 

@@ -862,3 +862,144 @@ fn lead_skip_with_ntsc_project_and_other_source_rate() {
         assert!(bad.is_empty(), "{name} ({n} sections): differing frames {bad:?}");
     }
 }
+
+// ---------- section seams: memory effects, variable frame rate, long stills and speed ----------
+
+/// ProRes export of `p` in a single pass and in sections (at most `max` inputs): differing frames.
+fn seam_diff(p: &Project, dir: &Path, name: &str, max: usize) -> (Vec<usize>, usize) {
+    let mut s = ExportSettings::from_project(p);
+    s.format = cl_export::Format::Mov;
+    s.codec = cl_export::Codec::ProRes;
+    let (one, cut, n) = both(p, &s, dir, name, max);
+    let fs = (p.settings.width * p.settings.height * 3) as usize;
+    let (a, b) = (rgb(&one), rgb(&cut));
+    assert_eq!(a.len(), b.len(), "{name}: frames");
+    (a.chunks(fs).zip(b.chunks(fs)).enumerate().filter(|(_, (x, y))| mean_diff(x, y) > 0.01).map(|x| x.0).collect(), n)
+}
+
+/// Seconds of clip time the chain of the clip starting at `clip_start` (the only one that jumps)
+/// runs through over all FFmpeg calls: from its first decoded frame (`start_time=` of a jump, else
+/// the clip start) to the end of each section.
+fn chain_secs(job: &cl_export::Job, clip_start: f64) -> f64 {
+    if job.sections() == 0 {
+        return job.duration.as_secs_f64() - clip_start;
+    }
+    let mut end = 0.0;
+    let mut sum = 0.0;
+    for k in 0..job.sections() {
+        let args = job.section_args().into_iter().find(|a| a.iter().any(|x| x.starts_with(&format!("sec_{k}.mov")))).unwrap();
+        let t = args.iter().position(|x| x.starts_with(&format!("sec_{k}.mov"))).unwrap() - 1;
+        end += args[t].parse::<f64>().unwrap();
+        let g = std::fs::read_to_string(job.workdir.path().join(format!("graph_{k}.txt"))).unwrap();
+        let skip = g.split("start_time=").nth(1).map_or(0.0, |r| r.split(|c: char| c != '.' && !c.is_ascii_digit()).next().unwrap().parse().unwrap());
+        sum += end - clip_start - skip;
+    }
+    sum
+}
+
+/// "Trails" (`tmix` over 8 frames) on an effect clip a section boundary runs through: the frames
+/// after the boundary still blend the frames before it, as in the single pass.
+#[test]
+fn trails_effect_across_section_boundary() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut q = rich_project(dir.path());
+    let s = Time::from_secs_f64;
+    let mut fails = Vec::new();
+    for (id, a, len) in [("echo", 1.0, 9.0), ("motion-blur", 0.2, 3.0)] {
+        q.timeline.tracks[3].clips = vec![Clip::new(ClipContent::Effect(FxRef::new(id)), s(a), s(len))];
+        let (bad, n) = seam_diff(&q, dir.path(), &format!("trails_{id}"), 3);
+        println!("{id}: {n} sections, differing frames {bad:?}");
+        if !bad.is_empty() {
+            fails.push(format!("{id} ({n} sections): differing frames {bad:?}"));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// Variable frame rate background (the frame on every whole second 20 ms late, except at the
+/// clip's source in point) entered via `-ss` in later sections: frame-identical to the single
+/// pass. Also a constant rate source trimmed off its frame grid (the first frame lies after the in point).
+#[test]
+fn vfr_background_across_section_boundaries() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("vfr.mkv");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=96x54:r=30:d=60", "-vf", "settb=1/1000,setpts='(N/30+0.02*eq(mod(N,30),0)*gt(N,0)*(1-eq(N,90)))/TB'", "-fps_mode", "passthrough", "-enc_time_base", "1/1000", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-pix_fmt", "yuv420p"], &f);
+    let vm = cl_media::probe(&f).unwrap();
+    let f = dir.path().join("ntsc.mp4");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=96x54:r=30000/1001:d=60", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-pix_fmt", "yuv420p"], &f);
+    let nm = cl_media::probe(&f).unwrap();
+    let mut fails = Vec::new();
+    for (name, src_in, vfr) in [("vfr", 3.0, true), ("cfr_off_grid", 3.0123, false), ("cfr_off_grid_ntsc", 2.9871, false)] {
+        let mut q = rich_project(dir.path());
+        q.timeline.tracks[1].hidden = true;
+        if name.ends_with("ntsc") {
+            q.settings.fps = Rational::new(30000, 1001);
+            let ClipContent::Media { media, .. } = &mut q.timeline.tracks[0].clips[0].content else { panic!() };
+            *media = nm.id;
+            q.media.push(nm.clone());
+        }
+        if vfr {
+            let ClipContent::Media { media, .. } = &mut q.timeline.tracks[0].clips[0].content else { panic!() };
+            *media = vm.id;
+            q.media.push(vm.clone());
+        }
+        q.timeline.tracks[0].clips[0].source_in = Time::from_secs_f64(src_in);
+        let max = if name.ends_with("ntsc") { 3 } else { 2 };
+        let (bad, n) = seam_diff(&q, dir.path(), name, max);
+        let job = cl_export::build_limited(&q, &ExportSettings::from_project(&q), &no_fonts, &dir.path().join("vfr_probe.mp4"), max).unwrap();
+        let jumped = (0..n).any(|k| std::fs::read_to_string(job.workdir.path().join(format!("graph_{k}.txt"))).unwrap().contains("start_time="));
+        let line = format!("{name}: {n} sections, jumped {jumped}, differing frames {bad:?}");
+        println!("{line}");
+        if !bad.is_empty() || !jumped {
+            fails.push(line);
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// A still image and a sped-up video under the whole project: sections frame-identical to the
+/// single pass, and they read about as many input seconds as the single pass instead of
+/// rendering each from the clip start in every section.
+#[test]
+fn long_still_and_speed_clip_are_not_rendered_from_the_start_per_section() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let img = dir.path().join("still.png");
+    ffmpeg(&["-f", "lavfi", "-i", "testsrc2=s=96x54", "-frames:v", "1"], &img);
+    let mut q = rich_project(dir.path());
+    q.timeline.tracks[1].hidden = true;
+    let still = MediaRef { id: MediaId::new(), path: img.clone(), kind: MediaKind::Image, duration: Time::ZERO, width: 96, height: 54, fps: None, has_audio: false, audio_streams: 0, video_codec: None, audio_codec: None, has_alpha: false };
+    // (name, change, longest lead-in per later section: 1–2 s by `lead_skip`; at 1.37× a source frame
+    // and a project frame meet only every 5 s)
+    let cases: [(&str, Box<dyn Fn(&mut Clip)>, f64); 3] = [
+        ("still", Box::new(|c: &mut Clip| c.content = ClipContent::Media { media: still.id, kind: MediaKind::Image }), 2.0),
+        ("speed", Box::new(|c: &mut Clip| c.speed = 2.0), 2.0),
+        ("speed_odd", Box::new(|c: &mut Clip| c.speed = 1.37), 7.0),
+    ];
+    q.media.push(still.clone());
+    let mut fails = Vec::new();
+    for (name, edit, lead) in cases {
+        let mut p = q.clone();
+        edit(&mut p.timeline.tracks[0].clips[0]);
+        let (bad, n) = seam_diff(&p, dir.path(), name, 2);
+        let mut s = ExportSettings::from_project(&p);
+        s.format = cl_export::Format::Mov;
+        s.codec = cl_export::Codec::ProRes;
+        let one = chain_secs(&build(&p, &s, &no_fonts, &dir.path().join("x.mov")).unwrap(), 0.0);
+        let parts = chain_secs(&cl_export::build_limited(&p, &s, &no_fonts, &dir.path().join("y.mov"), 2).unwrap(), 0.0);
+        let line = format!("{name}: {n} sections, clip seconds rendered single {one:.2}, sections {parts:.2}, differing frames {bad:?}");
+        println!("{line}");
+        if !bad.is_empty() || parts >= one + lead * (n - 1) as f64 {
+            fails.push(line);
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}

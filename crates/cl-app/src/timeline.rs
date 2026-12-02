@@ -1306,7 +1306,7 @@ fn toolbar_room(room: f32) -> (bool, bool) {
 impl App {
     /// Apply fade/volume from the timeline – with multi-selection for all clips with sound.
     fn apply_audio_handle(&mut self, clip: ClipId, h: AudioHandle, v: f32) {
-        let ids = if self.is_selected(clip) { self.selection() } else { vec![clip] };
+        let ids = if self.is_selected(clip) { self.editable_selection() } else { vec![clip] };
         let ops: Vec<EditOp> = ids
             .iter()
             .filter_map(|id| self.project.find_clip(*id).map(|(_, c)| c.clone()))
@@ -2268,7 +2268,12 @@ impl App {
         let mut snap_line: Option<f64> = None;
         let dragging = resp.dragged() || resp.drag_stopped();
         // Esc cancels moving clips (nothing is changed)
-        if esc && matches!(self.timeline.drag, Drag::Move { .. } | Drag::Trim { .. } | Drag::Key { .. }) {
+        if esc
+            && matches!(
+                self.timeline.drag,
+                Drag::Move { .. } | Drag::Trim { .. } | Drag::Key { .. } | Drag::Roll { .. } | Drag::Slip { .. } | Drag::Audio { .. }
+            )
+        {
             self.timeline.drag = Drag::None;
         } else if esc {
             self.timeline.key = None;
@@ -6222,6 +6227,29 @@ mod tests {
         assert_eq!((app.selected_key(), app.selection()), (None, vec![id]), "clip stays selected");
         app.run_action(&ctx, "escape");
         assert!(app.selection().is_empty());
+    }
+
+    /// Esc cancels a roll, slip or fade/volume drag like a move (before: they ran on and were
+    /// applied on release)
+    #[test]
+    fn esc_cancels_roll_slip_and_audio_drags() {
+        let (p, ids) = lanes(Rational::new(30, 1), false, &[(TrackKind::Video, true, &[(1.0, 4.0), (5.0, 2.0)])]);
+        let ctx = egui::Context::default();
+        let mut app = crate::saving::tests::test_app_with(ctx.clone());
+        app.set_doc(p);
+        let (a, b) = (ids[0][0], ids[0][1]);
+        let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for (i, d) in [Drag::Roll { left: a, right: b }, Drag::Slip { clip: a, src: 0.0, x: 0.0 }, Drag::Audio { clip: a, handle: AudioHandle::Volume, value: 0.0 }]
+            .into_iter()
+            .enumerate()
+        {
+            app.timeline.drag = d;
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, bench::SCREEN)), time: Some(i as f64), events: vec![esc.clone()], ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::bottom("tl").exact_height(bench::PANEL_H).show(ctx, |ui| app.timeline_panel(ui));
+            });
+            assert!(app.timeline.drag == Drag::None, "drag {i} cancelled");
+        }
     }
 
     /// Keys at 1 s and 2 s, the 1 s one selected: a new value for it keeps the selection; trimming

@@ -59,8 +59,10 @@ fn write_atomic_replaces_and_leaves_no_tmp() {
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
-/// Read a JSON settings file. If missing: default. If broken or unreadable, it is
-/// renamed to `<name>.bad-<seconds>` so the next save does not overwrite it.
+/// Read a JSON settings file. If missing or unreadable (locked by a backup tool): default, the
+/// file stays. A value of the wrong type falls back alone (with `#[serde(default)]`). Broken
+/// JSON is renamed to `<name>.bad-<seconds>` (only the newest such copy is kept) so the next
+/// save does not overwrite it.
 pub fn read_json_or_quarantine<T: serde::de::DeserializeOwned + Default>(p: &Path) -> T {
     read_json_converted(p, &|_| None)
 }
@@ -68,21 +70,61 @@ pub fn read_json_or_quarantine<T: serde::de::DeserializeOwned + Default>(p: &Pat
 /// Like [`read_json_or_quarantine`]; ids and paths of bundled content as versions up to 0.19.3
 /// stored them are converted on the way (`extra`: names only this file has, see `crate::legacy`).
 pub fn read_json_converted<T: serde::de::DeserializeOwned + Default>(p: &Path, extra: &dyn Fn(&str) -> Option<String>) -> T {
-    let r = std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|t| {
-        let mut v: serde_json::Value = serde_json::from_str(&t).map_err(|e| e.to_string())?;
-        cl_core::legacy::upgrade(&mut v, extra);
-        serde_json::from_value(v).map_err(|e| e.to_string())
-    });
-    match r {
-        Ok(v) => v,
-        Err(_) if !p.exists() => T::default(),
+    let text = match std::fs::read_to_string(p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return T::default(),
         Err(e) => {
-            let mut bad = p.as_os_str().to_owned();
-            bad.push(format!(".bad-{}", unix_secs()));
-            log::warn!("{}: {e}", p.display());
-            let _ = std::fs::rename(p, bad);
+            log::warn!("{}: could not read, using defaults and leaving the file alone: {e}", p.display());
+            return T::default();
+        }
+    };
+    let mut v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            quarantine(p, &e.to_string());
+            return T::default();
+        }
+    };
+    cl_core::legacy::upgrade(&mut v, extra);
+    match serde_json::from_value(v.clone()) {
+        Ok(t) => t,
+        Err(e) => {
+            // keep the good keys: drop each one that does not read on its own
+            if let Some(obj) = v.as_object_mut() {
+                let mut dropped = Vec::new();
+                obj.retain(|k, x| {
+                    let ok = serde_json::from_value::<T>(serde_json::json!({ k.as_str(): x.clone() })).is_ok();
+                    if !ok {
+                        dropped.push(k.clone());
+                    }
+                    ok
+                });
+                if let Ok(t) = serde_json::from_value(v) {
+                    log::warn!("{}: {e}; default for {}", p.display(), dropped.join(", "));
+                    return t;
+                }
+            }
+            quarantine(p, &e.to_string());
             T::default()
         }
+    }
+}
+
+/// Set an unusable file aside as `<name>.bad-<seconds>`, replacing older such copies.
+fn quarantine(p: &Path, err: &str) {
+    let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let dir = p.parent().unwrap_or(Path::new("."));
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&format!("{name}.bad-")) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let bad = dir.join(format!("{name}.bad-{}", unix_secs()));
+    // a locked file cannot be renamed: then at least a copy
+    let kept = std::fs::rename(p, &bad).or_else(|_| std::fs::copy(p, &bad).map(|_| ()));
+    match kept {
+        Ok(()) => log::warn!("{}: {err}; kept as {}, using defaults", p.display(), bad.display()),
+        Err(e) => log::warn!("{}: {err}; could not keep a copy ({e}), using defaults", p.display()),
     }
 }
 
@@ -102,6 +144,34 @@ fn broken_json_is_kept_aside() {
     assert!(bad.len() == 1 && bad[0].starts_with("settings.json.bad-"), "{bad:?}");
     std::fs::write(&p, "[1, 2]").unwrap();
     assert_eq!(read_json_or_quarantine::<Vec<u32>>(&p), vec![1, 2]);
+}
+
+/// Audit finding: a locked file or one hand-edited value of the wrong type reset every setting,
+/// and the next save wrote the defaults over the real file.
+#[test]
+fn settings_survive_a_read_hiccup_and_a_bad_value() {
+    #[derive(serde::Deserialize, Default, PartialEq, Debug)]
+    #[serde(default)]
+    struct S {
+        port: u16,
+        dir: String,
+    }
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("settings.json");
+    std::fs::write(&p, r#"{"port": 70000, "dir": "F:/Projects"}"#).unwrap();
+    assert_eq!(read_json_or_quarantine::<S>(&p), S { port: 0, dir: "F:/Projects".into() }, "only the bad key falls back");
+    assert!(p.is_file(), "and the file stays");
+    // unreadable (here a folder in its place): defaults, and the path is left alone
+    let locked = d.path().join("locked.json");
+    std::fs::create_dir(&locked).unwrap();
+    assert_eq!(read_json_or_quarantine::<S>(&locked), S::default());
+    assert!(locked.is_dir() && std::fs::read_dir(d.path()).unwrap().count() == 2);
+    // broken JSON: set aside, replacing an older copy (one generation)
+    std::fs::write(d.path().join("settings.json.bad-1"), "old").unwrap();
+    std::fs::write(&p, "{").unwrap();
+    assert_eq!(read_json_or_quarantine::<S>(&p), S::default());
+    let bad: Vec<_> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.contains(".bad-")).collect();
+    assert!(bad.len() == 1 && bad[0] != "settings.json.bad-1", "{bad:?}");
 }
 
 /// Path for display, consistently with the system's separator (settings and drafts also

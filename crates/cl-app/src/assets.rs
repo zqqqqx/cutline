@@ -2176,13 +2176,9 @@ impl App {
             .find(|t| t.id == "subtitle-clean")
             .map(|t| t.make())
             .unwrap_or_default();
-        let index = self.project.timeline.tracks.len();
-        let mut ops = vec![EditOp::InsertTrack {
-            index,
-            kind: TrackKind::Text,
-        }];
+        let (cues, dropped) = parse_subtitles(&bytes);
         let mut clips = Vec::new();
-        for (a, b, txt) in parse_subtitles(&bytes) {
+        for (a, b, txt) in cues {
             let mut c = Clip::new(
                 ClipContent::Text(TextStyle {
                     text: txt,
@@ -2199,30 +2195,40 @@ impl App {
             return;
         }
         let n = clips.len();
-        // create the track first, then the clips onto it
-        if let Some(OpOutput::Track(t)) = self.apply(ops.remove(0)) {
-            let ops = clips
-                .into_iter()
-                .map(|c| EditOp::AddClip {
-                    track: Some(t),
-                    clip: c,
-                })
-                .collect();
-            self.apply_batch(ops);
-            self.toast(format!("{n} captions imported"));
+        // a caption track (the caption tools work on it), track and clips as ONE undo step
+        let done = self.one_step(|app| {
+            let t = app.new_caption_track()?;
+            app.apply_batch(clips.into_iter().map(|clip| EditOp::AddClip { track: Some(t), clip }).collect())
+        });
+        if done.is_some() {
+            match dropped {
+                0 => self.toast(format!("{n} captions imported")),
+                d => self.toast(format!("{n} captions imported, {d} skipped")),
+            }
         }
     }
 
 }
 
-/// Read SRT/WebVTT: (start, end, text) per caption. UTF-8 (with/without BOM) or Windows Latin-1,
-/// hours optional (VTT `MM:SS.mmm`), cue settings after the time are ignored.
-/// Broken entries (wrong times, end before start, negative, infinite) are dropped.
-pub(crate) fn parse_subtitles(bytes: &[u8]) -> Vec<(Time, Time, String)> {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(t) => t.to_string(),
-        // shortcut: Latin-1 instead of Windows-1252 (only €, „“ … differ), enough for old SRT files
-        Err(_) => bytes.iter().map(|&b| b as char).collect(),
+/// Read SRT/WebVTT: (start, end, text) per caption, sorted by start, and the number of cues dropped
+/// for zero or negative length. UTF-8 (with/without BOM), UTF-16 with BOM or Windows Latin-1, hours
+/// optional (VTT `MM:SS.mmm`), cue settings after the time are ignored. A cue starts at its time line
+/// (also without a blank line before it); tags (`<i>`, `<font …>`, `{\an8}`) are removed, basic
+/// entities decoded. Overlapping cues end where the next one starts: captions never overlap (the
+/// caption list and „Add caption“ rely on it). Broken time lines (negative, infinite) are skipped.
+pub(crate) fn parse_subtitles(bytes: &[u8]) -> (Vec<(Time, Time, String)>, usize) {
+    let utf16 = |rest: &[u8], le: bool| {
+        let units: Vec<u16> = rest.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    let text = match bytes {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, true),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, false),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(t) => t.to_string(),
+            // shortcut: Latin-1 instead of Windows-1252 (only €, „“ … differ), enough for old SRT files
+            Err(_) => bytes.iter().map(|&b| b as char).collect(),
+        },
     };
     let ts = |s: &str| -> Option<Time> {
         let s = s.split_whitespace().next()?.replace(',', ".");
@@ -2234,21 +2240,68 @@ pub(crate) fn parse_subtitles(bytes: &[u8]) -> Vec<(Time, Time, String)> {
         };
         (secs < Time::LIMIT.as_secs_f64()).then(|| Time::from_secs_f64(secs))
     };
+    let times = |l: &str| l.split_once("-->").and_then(|(a, b)| Some((ts(a)?, ts(b)?)));
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
-    for block in text.trim_start_matches('\u{feff}').replace('\r', "").split("\n\n") {
-        let lines: Vec<&str> = block.lines().filter(|l| !l.trim().is_empty()).collect();
-        let Some(tl) = lines.iter().position(|l| l.contains("-->")) else {
+    let mut dropped = 0;
+    let mut i = 0;
+    while i < lines.len() {
+        let Some((a, b)) = times(lines[i]) else {
+            i += 1;
             continue;
         };
-        let Some((a, b)) = lines[tl].split_once("-->") else {
-            continue;
-        };
-        match (ts(a), ts(b)) {
-            (Some(a), Some(b)) if b > a => out.push((a, b, lines[tl + 1..].join("\n"))),
-            _ => {}
+        i += 1;
+        let from = i;
+        while i < lines.len() && !lines[i].trim().is_empty() && times(lines[i]).is_none() {
+            i += 1;
+        }
+        let mut body = &lines[from..i];
+        // no blank line before the next cue: its number ends this one
+        if i < lines.len() && body.last().is_some_and(|l| !l.trim().is_empty() && l.trim().bytes().all(|b| b.is_ascii_digit())) && times(lines[i]).is_some() {
+            body = &body[..body.len() - 1];
+        }
+        if b > a {
+            out.push((a, b, strip_markup(&body.join("\n"))));
+        } else {
+            dropped += 1;
         }
     }
-    out
+    out.sort_by_key(|c| c.0);
+    for k in 1..out.len() {
+        out[k - 1].1 = out[k - 1].1.min(out[k].0);
+    }
+    let n = out.len();
+    // cues with the same start: only the last one keeps a length
+    out.retain(|c| c.1 > c.0);
+    dropped += n - out.len();
+    (out, dropped)
+}
+
+/// Subtitle text without tags (`<i>`, `</font>`, `<00:01.000>`, `{\an8}`) and with `&amp;`, `&lt;`,
+/// `&gt;`, `&quot;`, `&apos;`, `&nbsp;` decoded. A `<` that opens no tag (`<3`, `a < b`) stays.
+fn strip_markup(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(c) = rest.chars().next() {
+        let tag = match c {
+            '<' => rest.find('>').filter(|&e| {
+                let inner = &rest[1..e];
+                inner.starts_with(|c: char| c.is_alphabetic() || c == '/') || (!inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit() || b == b':' || b == b'.'))
+            }),
+            '{' if rest[1..].starts_with('\\') => rest.find('}'),
+            _ => None,
+        };
+        match tag {
+            Some(e) => rest = &rest[e + 1..],
+            None => {
+                out.push(c);
+                rest = &rest[c.len_utf8()..];
+            }
+        }
+    }
+    // &amp; last: "&amp;lt;" stays "&lt;"
+    out.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -2347,27 +2400,87 @@ mod tests {
             t.clips.push(Clip::new(ClipContent::Text(TextStyle { text: txt.to_string(), ..Default::default() }), s(i as f64 * 2.0), s(1.5)));
         }
         p.timeline.tracks.push(t);
-        let srt = parse_subtitles(cl_export::to_srt(&p).as_bytes());
+        let srt = parse_subtitles(cl_export::to_srt(&p).as_bytes()).0;
         assert_eq!(srt.len(), 3);
         assert_eq!(srt[0], (s(0.0), s(1.5), "First line\nsecond".to_string()));
         assert_eq!(srt[2], (s(4.0), s(5.5), "Ümläut 🎬".to_string()));
-        assert_eq!(parse_subtitles(cl_export::to_vtt(&p).as_bytes()).len(), 3, "own VTT");
+        assert_eq!(parse_subtitles(cl_export::to_vtt(&p).as_bytes()).0.len(), 3, "own VTT");
         let vtt = "WEBVTT\n\n01:02.500 --> 01:04.000 align:start position:10%\nShort\n";
-        assert_eq!(parse_subtitles(vtt.as_bytes()), vec![(s(62.5), s(64.0), "Short".to_string())]);
+        assert_eq!(parse_subtitles(vtt.as_bytes()).0, vec![(s(62.5), s(64.0), "Short".to_string())]);
         // BOM, CRLF, Latin-1
         let mut latin = b"\xef\xbb\xbf1\r\n00:00:01,000 --> 00:00:02,000\r\nok\r\n\r\n".to_vec();
-        assert_eq!(parse_subtitles(&latin).len(), 1);
+        assert_eq!(parse_subtitles(&latin).0.len(), 1);
         latin = b"1\n00:00:01,000 --> 00:00:02,000\nGr\xfc\xdfe\n".to_vec();
-        assert_eq!(parse_subtitles(&latin)[0].2, "Grüße");
+        assert_eq!(parse_subtitles(&latin).0[0].2, "Grüße");
         // Broken input: none of it may get through or crash
         for bad in [
             "", "\n\n\n", "-->", "1\n-->\nx", "00:00:02,000 --> 00:00:01,000\nbackwards", "-1:00:00,000 --> 00:00:01,000\nneg",
             "NaN:00:00 --> 00:00:01\nnan", "inf:00:00 --> inf:00:01\ninf", "99999999999999:00:00 --> 99999999999999:00:01\nriesig",
             "00:00:01 --> \nleer", "a:b:c --> d:e:f\nx", "1:2:3:4 --> 1:2:3:5\nzu viele",
         ] {
-            assert!(parse_subtitles(bad.as_bytes()).is_empty(), "{bad:?}");
+            assert!(parse_subtitles(bad.as_bytes()).0.is_empty(), "{bad:?}");
         }
         // an entry without text stays (empty caption), a time without decimals works
-        assert_eq!(parse_subtitles(b"00:00:01 --> 00:00:03\n").len(), 1);
+        assert_eq!(parse_subtitles(b"00:00:01 --> 00:00:03\n").0.len(), 1);
+    }
+
+    /// Foreign subtitle files: cues without blank lines between them, a whitespace-only separator,
+    /// CRLF, tags and entities, UTF-16, out-of-order and overlapping (rolling) cues, zero-length cues
+    #[test]
+    fn subtitles_import_cleans_foreign_files() {
+        let s = |x: f64| Time::from_secs_f64(x);
+        let cue = |a: f64, b: f64, t: &str| (s(a), s(b), t.to_string());
+        let srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>Hello</i> &amp; <font color=\"#ff0\">you</font>\r\n2\r\n00:00:03,000 --> 00:00:04,000 X1:10 X2:20\r\n{\\an8}Top &lt;3\r\n \r\n3\r\n00:00:05,000 --> 00:00:06,000\r\n<3 B --> C\r\n";
+        let (cues, dropped) = parse_subtitles(srt.as_bytes());
+        assert_eq!(cues, [cue(1.0, 2.0, "Hello & you"), cue(3.0, 4.0, "Top <3"), cue(5.0, 6.0, "<3 B --> C")]);
+        assert_eq!(dropped, 0);
+        // YouTube VTT: word timestamps and <c> tags; rolling cues overlap and are sorted out of order
+        let vtt = "WEBVTT\n\n00:02.000 --> 00:05.000 align:start\nsecond<00:02.500><c> word</c>\n\n00:00.000 --> 00:04.000\nfirst\n\n00:06.000 --> 00:06.000\nzero\n\n00:07.000 --> 00:08.000\na\n\n00:07.000 --> 00:09.000\nb\n";
+        let (cues, dropped) = parse_subtitles(vtt.as_bytes());
+        assert_eq!(cues, [cue(0.0, 2.0, "first"), cue(2.0, 5.0, "second word"), cue(7.0, 9.0, "b")]);
+        assert_eq!(dropped, 2, "zero length and the cue with the same start");
+        // UTF-16 LE and BE with BOM
+        let text = "1\n00:00:01,000 --> 00:00:02,000\nGrüße\n";
+        let le: Vec<u8> = [0xff, 0xfe].into_iter().chain(text.encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let be: Vec<u8> = [0xfe, 0xff].into_iter().chain(text.encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!(parse_subtitles(&le).0, [cue(1.0, 2.0, "Grüße")]);
+        assert_eq!(parse_subtitles(&be).0, [cue(1.0, 2.0, "Grüße")]);
+    }
+
+    /// Hostile input never panics and never gives a cue without length (fuzz-style over cut, mixed
+    /// and byte-flipped samples)
+    #[test]
+    fn subtitles_import_never_panics() {
+        let base = b"\xff\xfe1\n00:00:01,000 --> 00:00:02,000\n<i>x</b>{\\an8}<\n\n-->\n00:00 --> 00:01\n&amp;&;<1:2.>{\\\n\r\n2\n99:59:59.999 --> 0:0:0\n\xc3\xa4\xe2\x82";
+        let mut seed = 7u32;
+        for i in 0..4000usize {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let mut b: Vec<u8> = base[(i % 3)..(base.len() - i % 5)].to_vec();
+            let at = seed as usize % b.len();
+            b[at] = (seed >> 16) as u8;
+            b.truncate(b.len() - (seed >> 8) as usize % 8);
+            let (cues, _) = parse_subtitles(&b);
+            assert!(cues.iter().all(|c| c.1 > c.0) && cues.windows(2).all(|w| w[0].1 <= w[1].0), "{b:?}");
+        }
+    }
+
+    /// SRT import: rolling (overlapping) cues land on ONE caption track, the caption tools see them,
+    /// and one undo removes track and captions
+    #[test]
+    fn subtitles_import_is_one_caption_track_and_one_step() {
+        let mut app = crate::saving::tests::test_app();
+        app.set_doc(Project::new("k"));
+        let before = app.doc.lock().unwrap().project().clone();
+        let steps = app.doc.lock().unwrap().undo_entries().len();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("roll.srt");
+        let srt: String = (0..40).map(|i| format!("{}\n00:00:{:02},000 --> 00:00:{:02},000\nline {i}\n\n", i + 1, i, i + 2)).collect();
+        std::fs::write(&path, srt).unwrap();
+        app.import_srt(&path);
+        assert_eq!(app.project.timeline.tracks.len(), 1, "one track for overlapping cues");
+        assert_eq!(app.caption_clips().len(), 40, "the caption tools see the imported cues");
+        assert_eq!(app.doc.lock().unwrap().undo_entries().len(), steps + 1, "one undo step");
+        app.undo();
+        assert!(app.doc.lock().unwrap().project() == &before, "undo removes track and captions");
     }
 }

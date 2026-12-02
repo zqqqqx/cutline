@@ -33,7 +33,7 @@ pub fn paste_targets(
         .and_then(|t| fits(p, t, clips[first].1.kind()))
         .zip(idx(clips[first].0))
         .map(|(ti, si)| ti as isize - si as isize);
-    clips
+    let mut items = clips
         .iter()
         .enumerate()
         .map(|(i, (src, c))| {
@@ -54,7 +54,18 @@ pub fn paste_targets(
             n.start = at + (c.start - t0);
             (dest, n)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    fresh_groups(items.iter_mut().map(|(_, c)| c));
+    items
+}
+
+/// Copies get groups of their own: one new id per source group, so copied group members stay
+/// grouped with each other, never with the originals.
+pub fn fresh_groups<'a>(clips: impl IntoIterator<Item = &'a mut Clip>) {
+    let mut fresh = std::collections::HashMap::new();
+    for g in clips.into_iter().filter_map(|c| c.group.as_mut()) {
+        *g = *fresh.entry(*g).or_insert_with(|| uuid::Uuid::new_v4().as_u64_pair().0);
+    }
 }
 
 /// Per target track: (track, start, end) of the pasted clips.
@@ -220,5 +231,20 @@ mod tests {
         let it = paste_targets(d.project(), &clips, Some(c), s(10.0));
         assert_eq!((it[0].0, it[1].0), (Some(b), Some(c)));
         assert!(it.iter().all(|(_, n)| n.id != clips[0].1.id && n.id != clips[1].1.id), "neue Kennungen");
+    }
+
+    /// Pasted copies of a group form a group of their own: before, they kept the originals' id, so
+    /// clicking a copy selected (and dragging moved) the originals far away too
+    #[test]
+    fn pasted_groups_get_their_own_id() {
+        let mut d = Document::new(Project::new("T"));
+        let a = track(&mut d, TrackKind::Text);
+        let (mut x, mut y, z) = (text(0.0, 1.0), text(1.0, 1.0), text(2.0, 1.0));
+        (x.group, y.group) = (Some(7), Some(7));
+        let it = paste_targets(d.project(), &[(a, x), (a, y), (a, z)], None, s(10.0));
+        let g = it[0].1.group.expect("still grouped");
+        assert_ne!(g, 7, "not the originals' group");
+        assert_eq!(it[1].1.group, Some(g), "the copies stay grouped with each other");
+        assert_eq!(it[2].1.group, None, "ungrouped stays ungrouped");
     }
 }

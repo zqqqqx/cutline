@@ -427,30 +427,35 @@ impl App {
     /// (`colors[i]` for `segs[i]`, in order; missing = none)
     fn add_colored_segments(&mut self, segs: &[cl_analyze::asr::Segment], offset: Time, colors: &[Vec<Option<[u8; 4]>>]) -> usize {
         // track and lines as ONE undo step
-        self.one_step(|app| {
-            let Some(t) = app.new_caption_track() else { return 0 };
-            let ops: Vec<EditOp> = segs
-                .iter()
-                .enumerate()
-                // checked after rounding to µs: one empty line would fail the whole batch
-                .filter(|(_, s)| Time::from_secs_f64(s.end - s.start) > Time::ZERO)
-                .map(|(i, s)| {
-                    let mut clip = app.caption_clip(
-                        &s.text,
-                        offset + Time::from_secs_f64(s.start),
-                        Time::from_secs_f64(s.end - s.start),
-                        s.words.iter().map(|w| Time::from_secs_f64(w - s.start)).collect(),
-                    );
-                    if let (Some(own), ClipContent::Text(st)) = (colors.get(i), &mut clip.content) {
-                        let v = spread_colors(&st.text, &mut own.iter().copied());
-                        st.set_char_colors(&v);
-                    }
-                    EditOp::AddClip { track: Some(t), clip }
-                })
-                .collect();
-            let n = ops.len();
-            if app.apply_batch(ops).is_some() { n } else { 0 }
+        self.one_step(|app| match app.new_caption_track() {
+            Some(t) => app.add_segments_to(t, segs, offset, colors),
+            None => 0,
         })
+    }
+
+    /// The lines as caption clips on track `t` in one batch; the number added
+    fn add_segments_to(&mut self, t: TrackId, segs: &[cl_analyze::asr::Segment], offset: Time, colors: &[Vec<Option<[u8; 4]>>]) -> usize {
+        let ops: Vec<EditOp> = segs
+            .iter()
+            .enumerate()
+            // checked after rounding to µs: one empty line would fail the whole batch
+            .filter(|(_, s)| Time::from_secs_f64(s.end - s.start) > Time::ZERO)
+            .map(|(i, s)| {
+                let mut clip = self.caption_clip(
+                    &s.text,
+                    offset + Time::from_secs_f64(s.start),
+                    Time::from_secs_f64(s.end - s.start),
+                    s.words.iter().map(|w| Time::from_secs_f64(w - s.start)).collect(),
+                );
+                if let (Some(own), ClipContent::Text(st)) = (colors.get(i), &mut clip.content) {
+                    let v = spread_colors(&st.text, &mut own.iter().copied());
+                    st.set_char_colors(&v);
+                }
+                EditOp::AddClip { track: Some(t), clip }
+            })
+            .collect();
+        let n = ops.len();
+        if self.apply_batch(ops).is_some() { n } else { 0 }
     }
 
     /// Style picker as small preview tiles
@@ -624,7 +629,7 @@ impl App {
                     .on_hover_text(crate::tr("Lines as long as in the selected style"))
                     .clicked()
                 {
-                    self.resegment_captions(items);
+                    self.resegment_captions();
                 }
                 self.translate_menu(ui, items);
             });
@@ -841,29 +846,54 @@ impl App {
         }
     }
 
-    /// Re-split existing captions into lines of the chosen length
-    fn resegment_captions(&mut self, items: &[Clip]) {
-        let segs: Vec<cl_analyze::asr::Segment> = items
+    /// Re-split the captions of each caption track into lines of the chosen length, as ONE undo step.
+    /// The emptied track vanishes, so the lines go to a new caption track per old one that keeps its
+    /// hidden flag; a locked track refuses with its message.
+    fn resegment_captions(&mut self) {
+        let tracks: Vec<(bool, Vec<Clip>)> = self
+            .project
+            .timeline
+            .tracks
             .iter()
-            .map(|c| cl_analyze::asr::Segment {
-                start: c.start.as_secs_f64(),
-                end: c.end().as_secs_f64(),
-                text: text_of(c),
-                words: karaoke_words(c).iter().map(|w| (c.start + *w).as_secs_f64()).collect(),
+            .filter(|t| is_caption_track(t) && !t.clips.is_empty())
+            .map(|t| {
+                let mut v = t.clips.clone();
+                v.sort_by_key(|c| c.start);
+                (t.hidden, v)
             })
             .collect();
         let p = self.caption_preset();
-        let new = cl_analyze::asr::resegment(&segs, p.max_chars, p.max_dur);
-        // the words only move between lines: their letters keep their colors in order
-        let mut own = items.iter().flat_map(|c| {
-            let s = style_of(c);
-            s.text.chars().zip(s.char_colors()).filter(|(ch, _)| !ch.is_whitespace()).map(|(_, col)| col).collect::<Vec<_>>()
+        let n = self.one_step(|app| {
+            app.apply_batch(tracks.iter().flat_map(|(_, v)| v).map(|c| EditOp::RemoveClip { clip: c.id }).collect())?;
+            let mut n = 0;
+            for (hidden, items) in &tracks {
+                let Some(t) = app.new_caption_track() else { continue };
+                if *hidden {
+                    app.apply(EditOp::SetTrackFlags { track: t, locked: false, hidden: true, muted: false });
+                }
+                let segs: Vec<cl_analyze::asr::Segment> = items
+                    .iter()
+                    .map(|c| cl_analyze::asr::Segment {
+                        start: c.start.as_secs_f64(),
+                        end: c.end().as_secs_f64(),
+                        text: text_of(c),
+                        words: karaoke_words(c).iter().map(|w| (c.start + *w).as_secs_f64()).collect(),
+                    })
+                    .collect();
+                let new = cl_analyze::asr::resegment(&segs, p.max_chars, p.max_dur);
+                // the words only move between lines: their letters keep their colors in order
+                let mut own = items.iter().flat_map(|c| {
+                    let s = style_of(c);
+                    s.text.chars().zip(s.char_colors()).filter(|(ch, _)| !ch.is_whitespace()).map(|(_, col)| col).collect::<Vec<_>>()
+                });
+                let colors: Vec<Vec<_>> = new.iter().map(|s| own.by_ref().take(s.text.chars().filter(|c| !c.is_whitespace()).count()).collect()).collect();
+                n += app.add_segments_to(t, &new, Time::ZERO, &colors);
+            }
+            Some(n)
         });
-        let colors: Vec<Vec<_>> = new.iter().map(|s| own.by_ref().take(s.text.chars().filter(|c| !c.is_whitespace()).count()).collect()).collect();
-        let mut ops: Vec<EditOp> = items.iter().map(|c| EditOp::RemoveClip { clip: c.id }).collect();
-        self.apply_batch(std::mem::take(&mut ops));
-        let n = self.add_colored_segments(&new, Time::ZERO, &colors);
-        self.toast(format!("{} {n} {}", icon::CHECK, crate::tr("lines")));
+        if let Some(n) = n {
+            self.toast(format!("{} {n} {}", icon::CHECK, crate::tr("lines")));
+        }
     }
 }
 
@@ -1371,14 +1401,40 @@ pub(crate) mod tests {
         }
         app.apply_batch(ops);
         app.settings.caption_preset = "word".into();
-        let items = app.caption_clips();
-        app.resegment_captions(&items);
+        app.resegment_captions();
         let got: Vec<(String, Vec<Option<[u8; 4]>>)> = app.caption_clips().iter().map(|c| (text_of(c), style_of(c).char_colors())).collect();
         let want = [("one", None), ("two", Some(red)), ("three", Some(red)), ("four", None), ("five", Some(blue))];
         assert_eq!(got.len(), want.len(), "{got:?}");
         for ((text, colors), (w, col)) in got.iter().zip(want) {
             assert_eq!((text.as_str(), colors.as_slice()), (w, vec![col; w.len()].as_slice()));
         }
+    }
+
+    /// Audit 0.27.0: „Split again“ on a locked caption track refused the removal but added a second
+    /// full set; when it worked it took two undo steps (one Ctrl+Z left no captions), and a hidden
+    /// caption track came back visible on a new track
+    #[test]
+    fn split_again_is_one_step_and_keeps_lock_and_hidden() {
+        let mut app = app_with_captions(4);
+        let t = app.caption_tracks()[0];
+        app.apply(EditOp::SetTrackFlags { track: t, locked: true, hidden: false, muted: false });
+        let before = app.doc.lock().unwrap().project().clone();
+        app.resegment_captions();
+        assert!(app.doc.lock().unwrap().project() == &before, "locked: nothing changes");
+        assert!(app.toasts.iter().any(|m| m.2), "the locked-track message");
+
+        app.apply(EditOp::SetTrackFlags { track: t, locked: false, hidden: true, muted: false });
+        let before = app.doc.lock().unwrap().project().clone();
+        let steps = app.doc.lock().unwrap().undo_entries().len();
+        app.settings.caption_preset = "word".into();
+        app.resegment_captions();
+        assert_eq!(app.doc.lock().unwrap().undo_entries().len(), steps + 1, "one undo step");
+        assert_eq!(app.caption_tracks().len(), 1, "one caption track, the emptied one is gone");
+        assert_eq!(app.project.timeline.tracks.len(), 1);
+        assert!(app.project.timeline.tracks[0].hidden, "a hidden caption track stays hidden");
+        assert_eq!(app.caption_clips().len(), 4);
+        app.undo();
+        assert!(app.doc.lock().unwrap().project() == &before, "one undo brings the captions back");
     }
 
     #[test]

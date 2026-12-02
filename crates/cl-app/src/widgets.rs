@@ -115,18 +115,20 @@ impl<'a> Slider<'a> {
         // Held knob: if the layout above changes while dragging (e.g. a reset button
         // appears), the slider gets a new ID and egui loses the drag.
         // So the slider remembers the press point and follows the mouse until it is released.
+        // The parent's stable id goes with it: the inspector of another clip (selection changed
+        // mid-drag) has another one and never takes the drag over.
         let grab = egui::Id::new("slider-grab");
         let origin = ui.input(|i| i.pointer.press_origin());
         if resp.drag_started() || resp.is_pointer_button_down_on() {
             if let Some(o) = origin {
-                ui.data_mut(|d| d.insert_temp(grab, (o, ui.layer_id())));
+                ui.data_mut(|d| d.insert_temp(grab, (o, ui.layer_id(), ui.id())));
             }
         }
-        let held = ui.data(|d| d.get_temp::<(egui::Pos2, egui::LayerId)>(grab));
+        let held = ui.data(|d| d.get_temp::<(egui::Pos2, egui::LayerId, egui::Id)>(grab));
         // only the slider under the press point, in the same layer (no hidden slider
-        // behind it) and only for exactly this mouse press
+        // behind it), of the same owner and only for exactly this mouse press
         let down = ui.input(|i| i.pointer.primary_down());
-        if held.is_some_and(|(o, l)| rect.contains(o) && l == ui.layer_id() && (!down || origin == Some(o))) {
+        if held.is_some_and(|(o, l, owner)| rect.contains(o) && l == ui.layer_id() && owner == ui.id() && (!down || origin == Some(o))) {
             if down {
                 if let Some(p) = ui.input(|i| i.pointer.latest_pos()) {
                     let nv = self.from_norm(((p.x - track.left()) / track.width()).clamp(0.0, 1.0));
@@ -136,12 +138,12 @@ impl<'a> Slider<'a> {
                     }
                 }
             } else {
-                ui.data_mut(|d| d.remove::<(egui::Pos2, egui::LayerId)>(grab));
+                ui.data_mut(|d| d.remove::<(egui::Pos2, egui::LayerId, egui::Id)>(grab));
                 out.commit = true;
             }
         } else if held.is_some() && !down {
             // released without the slider still lying under the press point
-            ui.data_mut(|d| d.remove::<(egui::Pos2, egui::LayerId)>(grab));
+            ui.data_mut(|d| d.remove::<(egui::Pos2, egui::LayerId, egui::Id)>(grab));
         }
         if resp.double_clicked() {
             if let Some(d) = self.default {
@@ -1142,6 +1144,39 @@ mod tests {
         assert!(!built.is_empty() && built.len() <= 30, "{}", built.len());
         assert_eq!(built[0], 0);
         assert!(height > 300.0 / 6.0 * 80.0, "content must stay as high as all rows: {height}");
+    }
+
+    /// Audit finding: a slider drag carried over to the slider of another clip drawn at the same
+    /// place after the selection changed mid-drag (stock download, Ctrl+A).
+    #[test]
+    fn a_slider_drag_stays_with_its_owner() {
+        use eframe::egui::{self, pos2, Event, PointerButton};
+        // the press lands under owner "a"; while held, the slider is drawn under `then`
+        let run = |then: &str| {
+            let ctx = egui::Context::default();
+            let frame = |owner: &str, events: Vec<Event>| {
+                let mut out = (0.5f32, super::Edit::default());
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Default::default(), vec2(400.0, 100.0))),
+                    events,
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.push_id(owner, |ui| out.1 = super::Slider::new(&mut out.0, 0.0..=1.0).show(ui));
+                    });
+                });
+                out
+            };
+            let press = pos2(30.0, 17.0);
+            frame("a", vec![]);
+            frame("a", vec![Event::PointerMoved(press), Event::PointerButton { pos: press, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+            frame(then, vec![Event::PointerMoved(pos2(200.0, 17.0))])
+        };
+        let (v, e) = run("a");
+        assert!(e.changed && v != 0.5, "the own slider follows the mouse");
+        let (v, e) = run("b");
+        assert!(!e.changed && v == 0.5, "another owner's slider stays put");
     }
 
     /// Enter in a value field: the typed number applies on leaving, unless it already came in the same frame.

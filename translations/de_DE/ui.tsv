@@ -138,6 +138,7 @@ Select a video or image clip in the timeline first	Wähle zuerst einen Video- od
 Drag onto a cut or click (next cut at the playhead or after the selected clip)	Auf einen Schnitt ziehen oder anklicken (nächster Schnitt am Playhead bzw. nach dem ausgewählten Clip)
 No captions found	Keine Untertitel gefunden
 {} captions imported	{} Untertitel importiert
+{} captions imported, {} skipped	{} Untertitel importiert, {} übersprungen
 Open plugin folder	Plugin-Ordner öffnen
 {} assets	{} Assets
 Drag the effect onto a clip	Ziehe den Effekt auf einen Clip

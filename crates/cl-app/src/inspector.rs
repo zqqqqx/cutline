@@ -336,7 +336,10 @@ impl App {
             }
         }
         match self.selected.and_then(|s| self.clip_view(s)) {
-            Some(clip) => self.clip_inspector(ui, clip),
+            // widgets per clip: a drag started on one clip never continues on the next one
+            Some(clip) => {
+                ui.push_id(clip.id, |ui| self.clip_inspector(ui, clip));
+            }
             None => {
                 let mut t = self.inspector_tab;
                 tab_bar(
@@ -495,7 +498,10 @@ impl App {
             }
         };
         let state = self.kf_state(c, p);
+        // playhead outside the clip: no key could be seen there, so neither diamond nor a keyed value
+        let inside = self.playhead_in(c);
         let e = theme::row(ui, label, |ui| {
+            ui.add_enabled_ui(inside || state == Kf::None, |ui| {
             let r = ui.allocate_ui(
                 vec2(
                     ui.available_width() - 18.0 - ui.spacing().item_spacing.x - 1.0,
@@ -511,10 +517,12 @@ impl App {
                     s.show(ui)
                 },
             );
-            if widgets::kf_button(ui, state).clicked() {
+            if ui.add_enabled_ui(inside, |ui| widgets::kf_button(ui, state)).inner.clicked() {
                 *kf = Some(vec![p]);
             }
             r.inner
+            })
+            .inner
         });
         if e.changed {
             self.set_prop(c, p, v);
@@ -700,7 +708,7 @@ impl App {
                 .iter()
                 .any(|p| !c.keyframes.get(*p).is_empty());
             if ui
-                .add(theme::ghost(format!(
+                .add_enabled(self.playhead_in(c), theme::ghost(format!(
                     "{}  Keyframe all",
                     if any { "◆" } else { "◇" }
                 )))
@@ -1750,7 +1758,8 @@ impl App {
         } else {
             ui.data_mut(|d| d.remove::<String>(name_id));
         }
-        if r.lost_focus() {
+        // Esc discards the typed name, as in the value fields
+        if r.lost_focus() && !widgets::field_esc(ui.ctx()) {
             if let Some(name) = renamed(&name, &self.project.name) {
                 self.apply(EditOp::Rename { name });
             }
@@ -2197,6 +2206,72 @@ mod tests {
         let c = Clip::new(ClipContent::Media { media: MediaId::new(), kind: MediaKind::Video }, Time::ZERO, Time::from_secs_f64(1.0));
         let t = tabs_for(&c);
         assert!(t[0].0 == ClipTab::Basic && t[1].0 == ClipTab::Audio);
+    }
+
+    /// Audit findings: a key set after a pause landed between frames (2.0123 s into the clip), and
+    /// with the playhead outside the clip a slider move or the diamond wrote a key on the clip's
+    /// end (never shown) or over its first key.
+    #[test]
+    fn keyframes_stay_on_the_frame_grid_and_inside_the_clip() {
+        let mut app = crate::saving::tests::test_app();
+        let mut p = Project::new("Keys");
+        p.settings.fps = Rational::new(30, 1);
+        let mut tr = Track::new(TrackKind::Text);
+        let c = Clip::new(ClipContent::Text(TextStyle::default()), Time::from_secs_f64(1.0), Time::from_secs_f64(5.0));
+        let id = c.id;
+        tr.clips.push(c);
+        p.timeline.tracks.push(tr);
+        app.set_doc(p);
+        let clip = |app: &App| app.project.find_clip(id).unwrap().1.clone();
+        let keys = |app: &App| clip(app).keyframes.get(Prop::Opacity).iter().map(|k| k.t).collect::<Vec<_>>();
+        app.playhead = Time::from_secs_f64(3.0123);
+        app.toggle_keyframe(id, &[Prop::Opacity]);
+        assert_eq!(keys(&app), [Time::from_secs_f64(2.0)], "on the playhead's frame");
+        app.playhead = Time::from_secs_f64(3.0);
+        assert!(app.kf_state(&clip(&app), Prop::Opacity) == Kf::Here, "the diamond agrees with the frame");
+        for at in [0.5, 6.0, 12.0] {
+            app.playhead = Time::from_secs_f64(at);
+            let mut c = clip(&app);
+            app.set_prop(&mut c, Prop::Opacity, 0.2);
+            assert!(c == clip(&app), "{at}: a slider move outside the clip changes nothing");
+            app.toggle_keyframe(id, &[Prop::Opacity]);
+            assert_eq!(keys(&app), [Time::from_secs_f64(2.0)], "{at}: nor does the diamond");
+        }
+    }
+
+    /// Esc in the project name field discarded nothing: leaving the field renamed anyway.
+    #[test]
+    fn esc_in_the_project_name_keeps_the_name() {
+        let mut app = crate::saving::tests::test_app();
+        app.set_doc(Project::new("Keys"));
+        app.inspector_tab = InspectorTab::Project;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.inspector_panel(ui));
+            });
+            app.sync_project();
+        };
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame(&mut app, vec![]);
+        let ids: Vec<egui::Id> = ctx.viewport(|v| v.prev_pass.widgets.layers().flat_map(|(_, w)| w.iter().map(|w| w.id)).collect());
+        let type_in = |app: &mut App, end: egui::Key| {
+            for id in &ids {
+                ctx.memory_mut(|m| m.request_focus(*id));
+                frame(app, vec![]);
+                if crate::app::typing(&ctx) {
+                    frame(app, vec![egui::Event::Text("Zed".into())]);
+                    frame(app, vec![key(end)]);
+                    frame(app, vec![]);
+                    return;
+                }
+            }
+            panic!("no text field among {} widgets", ids.len());
+        };
+        type_in(&mut app, egui::Key::Escape);
+        assert_eq!(app.project.name, "Keys", "Esc keeps the name");
+        type_in(&mut app, egui::Key::Enter);
+        assert!(app.project.name.contains("Zed"), "Enter renames: {}", app.project.name);
     }
 }
 

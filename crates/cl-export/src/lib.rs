@@ -844,7 +844,8 @@ fn build_sections(
     base: usize,
     lim: sections::Limits,
 ) -> Result<Job> {
-    let plan = sections::plan(units, start, end, sections::grid_step(s.fps), base, lim)
+    let step = sections::grid_step(s.fps);
+    let plan = sections::plan(units, start, end, step, base, lim)
         .map_err(|t| ExportError::TooManyClips(sections::clock(t)))?;
     let workdir = export_workdir()?;
     let dur = end - start;
@@ -863,11 +864,14 @@ fn build_sections(
     let (mut uniq, mut pass_base) = (0, 0);
     let mut secs = Vec::new();
     for (k, &(a, b)) in plan.iter().enumerate() {
+        // effects with memory across frames get the frames before the section (rendered, then dropped)
+        // shortcut: clips that end inside the lead-in are not in the section's planned input count; count them if a section overflows
+        let lead = if video { graph::memory_lead(p, a, start, step) } else { Time::ZERO };
         let mut ctx = graph::Ctx {
             w,
             h,
             fps: fps.clone(),
-            start: a,
+            start: a - lead,
             workdir: workdir.path(),
             fonts,
             inputs: Vec::new(),
@@ -887,7 +891,12 @@ fn build_sections(
         // the branches wait for each other (measured: a multiple of the sum of both runs)
         let mut runs = Vec::new();
         if video {
-            let full = graph::video_part(&mut ctx, p, b, b - a)?;
+            let mut full = graph::video_part(&mut ctx, p, b, b - a + lead)?;
+            if lead > Time::ZERO {
+                let n = (lead.as_secs_f64() * s.fps.as_f64()).round();
+                ctx.graph.push(format!("[{full}]trim=start_frame={n},setpts=PTS-STARTPTS[lead]"));
+                full = "lead".into();
+            }
             ctx.graph.push(format!("[{full}]split[vmain][pv0]"));
             ctx.graph.push(format!("[pv0]fps=2:eof_action=pass,scale={PREVIEW_W}:-2[pv]"));
             let mut outs: Vec<String> = Vec::new();
@@ -2123,7 +2132,8 @@ fn subtitles(p: &Project, ms_sep: char, start: Time, end: Time) -> String {
         .filter(|t| t.kind == TrackKind::Text && !t.hidden)
         .flat_map(|t| t.clips.iter())
         .filter_map(|c| match &c.content {
-            ClipContent::Text(s) if c.end() > start && c.start < end => {
+            // disabled (V) clips are not burned in either
+            ClipContent::Text(s) if !c.disabled && c.end() > start && c.start < end => {
                 // blank lines end the cue; in VTT <, >, & are markup and "-->" separates times
                 let mut t = s.text.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>().join("\n");
                 if vtt {
@@ -4633,6 +4643,9 @@ mod tests {
         let txt = |s: &str| ClipContent::Text(TextStyle { text: s.into(), ..Default::default() });
         t.clips.push(Clip::new(txt("<3 A --> B & C\n\ntwo"), Time::from_secs_f64(1.0), Time::from_secs_f64(2.0)));
         t.clips.push(Clip::new(txt("later"), Time::from_secs_f64(5.0), Time::from_secs_f64(1.0)));
+        let mut off = Clip::new(txt("disabled"), Time::from_secs_f64(7.0), Time::from_secs_f64(1.0));
+        off.disabled = true;
+        t.clips.push(off);
         p.timeline.tracks.push(t);
         assert_eq!(
             to_vtt(&p),

@@ -1,7 +1,7 @@
 //! Fine cutting: time by number input (start, duration, source start), nudging by frames
 //! (Alt+←/→), roll and slip by Alt-dragging, paste attributes (Ctrl+Alt+V) and groups.
 
-use cl_core::{Clip, ClipContent, ClipId, EditOp, MediaKind, Time};
+use cl_core::{Clip, ClipContent, ClipId, CoreError, Edge, EditOp, MediaKind, OpSource, Time};
 use eframe::egui::{self, RichText};
 
 use crate::app::App;
@@ -92,6 +92,58 @@ fn timing_edit(c: &Clip, start: f64, dur: f64, src: f64, fps: f64) -> Option<(Ti
     (new.1 > Time::ZERO && new != (c.start, c.duration, c.source_in)).then_some(new)
 }
 
+/// Typed time of a „Timing“ field in seconds: the shown `m:ss.ff` (frames after the point or
+/// comma), `h:mm:ss:ff`, plain seconds („3.5“, „3,5“) or frames („12f“). A leading `+`/`-`
+/// adds to or subtracts from `cur`.
+fn parse_timing(s: &str, fps: f64, cur: f64) -> Option<f64> {
+    let s = s.trim().replace(',', ".");
+    let (sign, body) = match (s.strip_prefix('+'), s.strip_prefix('-')) {
+        (Some(r), _) => (1.0, r),
+        (_, Some(r)) => (-1.0, r),
+        _ => (0.0, s.as_str()),
+    };
+    let body = body.trim();
+    let v = if let Some(n) = body.strip_suffix(['f', 'F']) {
+        n.trim().parse::<f64>().ok()? / fps
+    } else if body.contains(':') {
+        let mut parts: Vec<&str> = body.split(':').collect();
+        let frames = if parts.len() == 4 {
+            parts.pop()?
+        } else {
+            let last = parts.pop()?;
+            let (sec, f) = last.split_once('.').unwrap_or((last, "0"));
+            parts.push(sec);
+            f
+        };
+        if parts.len() > 3 {
+            return None;
+        }
+        let whole = parts.iter().try_fold(0.0, |acc, p| Some(acc * 60.0 + p.trim().parse::<u32>().ok()? as f64))?;
+        whole + frames.trim().parse::<u32>().ok()? as f64 / fps
+    } else {
+        body.parse::<f64>().ok()?
+    };
+    let v = if sign == 0.0 { v } else { cur + sign * v };
+    v.is_finite().then_some(v)
+}
+
+/// Audit finding: „0:04.19“ (the shown format) was ignored and „1,5“ too.
+#[test]
+fn timing_fields_take_the_shown_format() {
+    let p = |s: &str| parse_timing(s, 30.0, 10.0);
+    let near = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-9);
+    assert!(near(p("0:04.19"), 4.0 + 19.0 / 30.0), "m:ss.ff");
+    assert!(near(p("1:02,05"), 62.0 + 5.0 / 30.0), "decimal comma");
+    assert!(near(p("0:01:02:03"), 62.0 + 3.0 / 30.0), "timecode");
+    assert!(near(p("1:05"), 65.0), "m:ss");
+    assert!(near(p("3.5"), 3.5) && near(p("3,5"), 3.5), "plain seconds");
+    assert!(near(p("12f"), 0.4), "frames");
+    assert!(near(p("+12f"), 10.4) && near(p("-1,5"), 8.5) && near(p("+0:01.00"), 11.0), "relative");
+    for bad in ["", "abc", "1:2:3:4:5", "0:04.x", "f", "1:-2"] {
+        assert_eq!(p(bad), None, "{bad:?}");
+    }
+}
+
 impl App {
     /// „Timing“ section in the inspector: start, duration and (for media) source start as numbers.
     pub fn timing_section(&mut self, ui: &mut egui::Ui, c: &Clip) {
@@ -108,6 +160,7 @@ impl App {
             format!("{}:{:02}.{:02}", s / 60, s % 60, f)
         };
         let step = 1.0 / fps;
+        let parse = |cur: f64| move |s: &str| parse_timing(s, fps, cur);
         let mut changed = false;
         theme::row(ui, "Start", |ui| {
             changed |= ui
@@ -117,7 +170,8 @@ impl App {
                         .speed(step)
                         .update_while_editing(false)
                         .clamp_existing_to_range(false)
-                        .custom_formatter(fmt),
+                        .custom_formatter(fmt)
+                        .custom_parser(parse(c.start.as_secs_f64())),
                 )
                 .on_hover_text(crate::tr("Drag or type; frames as m:ss.ff"))
                 .changed();
@@ -130,14 +184,15 @@ impl App {
                         .speed(step)
                         .update_while_editing(false)
                         .clamp_existing_to_range(false)
-                        .custom_formatter(fmt),
+                        .custom_formatter(fmt)
+                        .custom_parser(parse(c.duration.as_secs_f64())),
                 )
                 .changed();
         });
         if let Some(max) = limit {
             let max = max + c.source_in.as_secs_f64() - c.source_in.as_secs_f64();
             theme::row(ui, "Source from", |ui| {
-                changed |= ui.add(egui::DragValue::new(&mut src).range(0.0..=max.max(0.0)).speed(step).update_while_editing(false).clamp_existing_to_range(false).custom_formatter(fmt)).on_hover_text(crate::tr("Slip: different part of the source, position and length stay (Alt+drag on the clip)")).changed();
+                changed |= ui.add(egui::DragValue::new(&mut src).range(0.0..=max.max(0.0)).speed(step).update_while_editing(false).clamp_existing_to_range(false).custom_formatter(fmt).custom_parser(parse(c.source_in.as_secs_f64()))).on_hover_text(crate::tr("Slip: different part of the source, position and length stay (Alt+drag on the clip)")).changed();
             });
         }
         if changed {
@@ -150,14 +205,13 @@ impl App {
     /// Alt+←/→: nudge selected clips by frames.
     pub fn nudge(&mut self, frames: i64) {
         self.commit_live();
-        let fps = self.project.settings.fps.as_f64();
-        let d = Time::from_secs_f64(frames as f64 / fps);
         let ids: Vec<(ClipId, f64)> =
-            self.selection().into_iter().filter_map(|id| self.project.find_clip(id).map(|(_, c)| (id, c.start.as_secs_f64()))).collect();
+            self.editable_selection().into_iter().filter_map(|id| self.project.find_clip(id).map(|(_, c)| (id, c.start.as_secs_f64()))).collect();
         let Some(&(first, st)) = ids.first() else {
             return;
         };
-        let moves = crate::timeline::group_moves(&ids, first, Time(Time::from_secs_f64(st).0 + d.0));
+        // on the frame grid: a rounded one-frame step added press after press drifts off it
+        let moves = crate::timeline::group_moves(&ids, first, Time::from_secs_f64(st).step_frames(self.project.settings.fps, frames));
         match crate::timeline::group_in_time(&self.project, &moves) {
             Ok(op) => {
                 self.apply(op);
@@ -186,55 +240,44 @@ impl App {
 
     /// Roll: move the cut between two adjacent clips (both adapt).
     pub fn roll_edit(&mut self, left: ClipId, right: ClipId, to: f64) {
-        let (Some((_, l)), Some((_, r))) =
+        let (Some((_, l)), Some((tr, r))) =
             (self.project.find_clip(left), self.project.find_clip(right))
         else {
             return;
         };
-        let (l, r) = (l.clone(), r.clone());
+        let magnet = tr.main && self.project.settings.main_track_magnet;
+        let (l_start, r_start, r_end) = (l.start, r.start, r.end());
         let fps = self.project.settings.fps.as_f64();
         let to = (to * fps).round() / fps;
-        let min = l.start.as_secs_f64() + 1.0 / fps;
-        let max = r.end().as_secs_f64() - 1.0 / fps;
-        let to = to.clamp(min, max);
-        let delta = to - r.start.as_secs_f64();
-        // Respect source limits: the right one needs material before, the left one after. Only video/audio
-        // have a time-bound source (like TrimClip in the core); text, image, effect do not
-        let timed = matches!(r.content, ClipContent::Media { kind: MediaKind::Video | MediaKind::Audio, .. });
-        let r_src = r.source_in.as_secs_f64() + if timed { delta * r.speed as f64 } else { 0.0 };
-        if r_src < 0.0 {
-            self.toast_err("No more media at the start of the right clip");
-            return;
-        }
-        if let Some(lim) = source_limit(self, &l) {
-            let need = l.source_in.as_secs_f64() + (to - l.start.as_secs_f64()) * l.speed as f64;
-            let len = lim + l.duration.as_secs_f64() * l.speed as f64;
-            if need > len + 1e-3 {
-                self.toast_err("No more media at the end of the left clip");
-                return;
-            }
-        }
-        let t = |v: f64| Time::from_secs_f64(v);
-        let cut = t(to);
+        let min = l_start.as_secs_f64() + 1.0 / fps;
+        let max = r_end.as_secs_f64() - 1.0 / fps;
+        let cut = Time::from_secs_f64(to.clamp(min, max));
+        // Two trims: they keep reverse, speed and the source limits right
         let mut ops = vec![
-            EditOp::SetClipTiming {
-                clip: l.id,
-                start: l.start,
-                duration: cut - l.start,
-                source_in: l.source_in,
-            },
-            EditOp::SetClipTiming {
-                clip: r.id,
-                start: cut,
-                duration: r.end() - cut,
-                source_in: t(r_src),
-            },
+            EditOp::TrimClip { clip: left, edge: Edge::End, to: cut },
+            EditOp::TrimClip { clip: right, edge: Edge::Start, to: cut },
         ];
-        // The clip that gets shorter first, otherwise both overlap briefly (rejected)
-        if cut > r.start {
+        // The clip that gets shorter first, else the other one's trim stops at it. On the magnet main
+        // track the right one always first: the left one's trim pulls it along
+        if cut > r_start || magnet {
             ops.reverse();
         }
-        self.apply_batch(ops);
+        // a trim clamped at a source limit leaves the cut elsewhere: then nothing changes
+        let mut short = None;
+        let res = self.doc.lock().unwrap_or_else(|e| e.into_inner()).transaction(|d| {
+            d.apply(EditOp::Batch { label: String::new(), ops }, OpSource::Ui)?;
+            let p = d.project();
+            if p.find_clip(left).map(|(_, c)| c.end()) != Some(cut) {
+                short = Some("No more media at the end of the left clip");
+            } else if p.find_clip(right).map(|(_, c)| (c.start, c.end())) != Some((cut, r_end)) {
+                short = Some("No more media at the start of the right clip");
+            }
+            short.map_or(Ok(()), |_| Err(CoreError::InvalidDuration))
+        });
+        self.sync_project();
+        if let Err(e) = res {
+            self.toast_err(short.map_or(e.to_string(), str::to_string));
+        }
     }
 
     /// Slip: move the source start, position and length stay.
@@ -528,5 +571,69 @@ mod tests {
             let (l, r) = (app.project.find_clip(ia).unwrap().1, app.project.find_clip(ib).unwrap().1);
             assert_eq!((l.end(), r.start, r.end()), (t(to), t(to), t(4.0)), "cut to {to}");
         }
+    }
+
+    /// Roll next to a reversed clip: its end shows source 2 s and keeps it, only the head grows or
+    /// shrinks (before: its whole picture shifted by the roll distance). Also on the magnet main track.
+    #[test]
+    fn roll_edit_keeps_a_reversed_clips_picture() {
+        let t = Time::from_secs_f64;
+        for main in [false, true] {
+            let mut app = crate::saving::tests::test_app();
+            let mut p = cl_core::Project::new("R");
+            p.settings.main_track_magnet = true;
+            let m = cl_core::MediaRef {
+                id: cl_core::MediaId::new(),
+                path: "m".into(),
+                kind: MediaKind::Video,
+                duration: t(20.0),
+                width: 64,
+                height: 36,
+                fps: None,
+                has_audio: false,
+                audio_streams: 0,
+                video_codec: None,
+                audio_codec: None,
+                has_alpha: false,
+            };
+            let content = ClipContent::Media { media: m.id, kind: MediaKind::Video };
+            let a = Clip::new(content.clone(), t(0.0), t(10.0));
+            let mut b = Clip::new(content, t(10.0), t(6.0));
+            b.source_in = t(2.0);
+            b.fx.reverse = true;
+            let (ia, ib) = (a.id, b.id);
+            let mut tr = cl_core::Track::new(cl_core::TrackKind::Video);
+            tr.main = main;
+            tr.clips = vec![a, b];
+            p.timeline.tracks.push(tr);
+            p.media.push(m);
+            app.set_doc(p);
+            for to in [9.0, 11.0] {
+                app.roll_edit(ia, ib, to);
+                let (l, r) = (app.project.find_clip(ia).unwrap().1, app.project.find_clip(ib).unwrap().1);
+                assert_eq!((l.source_in, l.end()), (t(0.0), t(to)), "left, cut to {to}, main {main}");
+                assert_eq!((r.start, r.end(), r.source_in), (t(to), t(16.0), t(2.0)), "right, cut to {to}, main {main}");
+            }
+        }
+    }
+
+    /// Alt+← twice at 30 fps lands exactly on frame 58 (before: 1 µs off the grid, a black frame at
+    /// the cut to a clip ending there)
+    #[test]
+    fn nudge_stays_on_the_frame_grid() {
+        let mut app = crate::saving::tests::test_app();
+        let t = Time::from_secs_f64;
+        let mut p = cl_core::Project::new("N");
+        p.settings.fps = cl_core::Rational::new(30, 1);
+        let mut tr = cl_core::Track::new(cl_core::TrackKind::Text);
+        let c = Clip::new(ClipContent::Text(cl_core::TextStyle::default()), t(2.0), t(1.0));
+        let id = c.id;
+        tr.clips.push(c);
+        p.timeline.tracks.push(tr);
+        app.set_doc(p);
+        app.select_only(Some(id));
+        app.nudge(-1);
+        app.nudge(-1);
+        assert_eq!(app.project.find_clip(id).unwrap().1.start, t(58.0 / 30.0));
     }
 }

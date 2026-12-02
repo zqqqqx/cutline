@@ -63,8 +63,18 @@ pub struct Quick {
 /// thumbnail, playback volume, preview speed and scopes. If something is missing or the file is broken, the default applies to it.
 pub fn last_used(text: &str) -> (Quick, bool, crate::thumb::Opts, crate::audio::Volume, f64, bool) {
     let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let mut q: Quick = serde_json::from_value(v["quick"].clone()).unwrap_or_default();
+    // hand-edited values into the sliders' ranges (a pause of 0 s would cut every gap)
+    q.thresh_db = q.thresh_db.clamp(-60.0, -10.0);
+    q.min_pause = q.min_pause.clamp(0.2, 3.0);
+    q.pad_before = q.pad_before.clamp(0.0, 0.5);
+    q.pad_after = q.pad_after.clamp(0.0, 0.5);
+    q.duck_db = q.duck_db.clamp(1.0, 40.0);
+    q.ramp_ms = q.ramp_ms.clamp(0.0, 2000.0);
+    q.zoom = q.zoom.clamp(1.05, 2.0);
+    q.zoom_dur = q.zoom_dur.clamp(0.6, 5.0);
     (
-        serde_json::from_value(v["quick"].clone()).unwrap_or_default(),
+        q,
         v["safe_area"].as_bool().unwrap_or(false),
         serde_json::from_value(v["thumb"].clone()).unwrap_or_default(),
         serde_json::from_value::<crate::audio::Volume>(v["volume"].clone())
@@ -117,6 +127,9 @@ fn last_used_values_survive_a_restart() {
         assert_eq!(vol, crate::audio::Volume { percent: 100.0, muted: false }, "{bad}");
         assert_eq!(speed, 1.0, "{bad}");
     }
+    // hand-edited values land in the sliders' ranges
+    let (q, ..) = last_used(r#"{"quick": {"min_pause": 0, "zoom": 50, "thresh_db": -1000, "ramp_ms": -5}}"#);
+    assert_eq!((q.min_pause, q.zoom, q.thresh_db, q.ramp_ms), (0.2, 2.0, -60.0, 0.0));
 }
 
 impl Default for Quick {

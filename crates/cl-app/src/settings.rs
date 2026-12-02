@@ -193,6 +193,33 @@ impl Default for AppSettings {
     }
 }
 
+/// Settings file and its keys as this window last read or wrote them (see [`AppSettings::save`])
+static BASE: std::sync::Mutex<Option<(PathBuf, serde_json::Value)>> = std::sync::Mutex::new(None);
+
+fn base_lock() -> std::sync::MutexGuard<'static, Option<(PathBuf, serde_json::Value)>> {
+    BASE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Keys to write: this window's (`mine`) where it changed them since `base`, otherwise what is on
+/// `disk`. Recent projects the other window added stay behind this window's own.
+fn merge_settings(mut mine: serde_json::Map<String, serde_json::Value>, base: Option<&serde_json::Value>, disk: Option<&serde_json::Value>) -> serde_json::Map<String, serde_json::Value> {
+    for (k, v) in mine.iter_mut() {
+        let (Some(b), Some(d)) = (base.and_then(|b| b.get(k)), disk.and_then(|d| d.get(k))) else {
+            continue;
+        };
+        if v == b {
+            *v = d.clone();
+        } else if let (Some(m), Some(dl), Some(bl)) = (v.as_array_mut().filter(|_| k == "recent"), d.as_array(), b.as_array()) {
+            for x in dl {
+                if !bl.contains(x) && !m.contains(x) {
+                    m.push(x.clone());
+                }
+            }
+        }
+    }
+    mine
+}
+
 impl AppSettings {
     fn path() -> PathBuf {
         paths::data_dir().join("settings.json")
@@ -226,6 +253,7 @@ impl AppSettings {
                 paths::remove_older(&paths::data_dir().join("thumbs"), age, &[]);
             });
         }
+        *base_lock() = serde_json::to_value(&s).ok().map(|v| (Self::path(), v));
         s
     }
     /// Bring values of hand-edited or foreign files into the ranges of the sliders
@@ -250,12 +278,29 @@ impl AppSettings {
         }
     }
 
+    /// Writes only the keys this window changed since it last read or wrote the file; the others
+    /// keep what is on disk, so a second window does not undo this one's changes (or the other way round).
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(paths::data_dir());
-        let _ = paths::write_atomic(
-            &Self::path(),
-            serde_json::to_string_pretty(self).unwrap_or_default(),
-        );
+        let p = Self::path();
+        let Ok(serde_json::Value::Object(mine)) = serde_json::to_value(self) else {
+            return;
+        };
+        let disk = match std::fs::read_to_string(&p) {
+            Ok(t) => serde_json::from_str::<serde_json::Value>(&t).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // locked or half there: never replace a file this window could not even read
+            Err(e) => {
+                log::warn!("{}: not saved, could not read it first: {e}", p.display());
+                return;
+            }
+        };
+        let mut base = base_lock();
+        let known = base.as_ref().filter(|(at, _)| *at == p).map(|(_, v)| v);
+        let out = merge_settings(mine.clone(), known, disk.as_ref());
+        if paths::write_atomic(&p, serde_json::to_string_pretty(&out).unwrap_or_default()).is_ok() {
+            *base = Some((p, serde_json::Value::Object(mine)));
+        }
     }
     pub fn lang(&self) -> cl_i18n::Lang {
         cl_i18n::Lang::ALL
@@ -1203,6 +1248,34 @@ mod tests {
         assert_eq!(lang, cl_i18n::Lang::En);
     }
 
+    /// Audit finding: with two windows open, one window's autosave wrote back its old copy of every
+    /// setting, undoing the other window's theme, folder and recent projects.
+    #[test]
+    fn a_second_window_keeps_the_other_windows_settings() {
+        let _home = crate::paths::TestHome::new();
+        let mut a = AppSettings::load();
+        a.save();
+        // the other window (another process) changes the theme and opens a project
+        let p = AppSettings::path();
+        let mut other: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        other["theme"] = "light".into();
+        other["recent"] = serde_json::json!(["other.cutline"]);
+        crate::paths::write_atomic(&p, other.to_string()).unwrap();
+        a.accent = "#FF0000".into();
+        a.add_recent(std::path::Path::new("mine.cutline"));
+        a.save();
+        let back: AppSettings = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.theme, "light", "the other window's change stays");
+        assert_eq!(back.accent, "#FF0000", "this window's change lands");
+        assert_eq!(back.recent, [std::path::PathBuf::from("mine.cutline"), "other.cutline".into()]);
+        // a file this window cannot read is not replaced
+        std::fs::remove_file(&p).unwrap();
+        std::fs::create_dir(&p).unwrap();
+        a.theme = "gray".into();
+        a.save();
+        assert!(p.is_dir());
+    }
+
     #[test]
     fn mcp_restarts_at_once_on_the_same_port() {
         let start = |port| {
@@ -1289,7 +1362,7 @@ mod tests {
         ok.sanitize();
         assert_eq!(ok.new_fps, cl_core::Rational::new(24000, 1001));
         assert!(serde_json::from_str::<AppSettings>("{}").is_ok());
-        // wrong type: error, the file is set aside (paths::read_json_or_quarantine)
+        // wrong type: error here; paths::read_json_or_quarantine then drops only that key
         assert!(serde_json::from_str::<AppSettings>(r#"{"ui_scale":"large"}"#).is_err());
     }
 
