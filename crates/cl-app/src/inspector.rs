@@ -1238,6 +1238,10 @@ impl App {
     }
 
     fn adjust_props(&mut self, ui: &mut egui::Ui, c: &mut Clip, e: &mut Edit) {
+        let idle = self.tasks.running("autocolor").is_none();
+        if ui.add_enabled(idle, theme::secondary(format!("{}  Auto", icon::MAGIC_WAND))).clicked() {
+            self.auto_color(&ui.ctx().clone());
+        }
         let a = &mut c.fx.adjust;
         theme::section(ui, "Light");
         for (label, v) in [

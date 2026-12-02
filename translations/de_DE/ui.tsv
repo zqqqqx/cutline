@@ -158,6 +158,7 @@ Sample format {} not supported	Sample-Format {} nicht unterstützt
 Export finished ({} s)	Export fertig ({} s)
 {} s	{} s
 approx. {} MB	ca. {} MB
+{} × approx. {} MB	{} × ca. {} MB
 Save to	Speichern in
 Resolution	Auflösung
 Project ({}×{})	Projekt ({}×{})
@@ -205,6 +206,9 @@ Screen	Negativ multiplizieren
 Add~blend	Addieren
 Darken	Abdunkeln
 Lighten	Aufhellen
+Overlay~blend	Überlagern
+Soft light	Weiches Licht
+Difference	Differenz
 Flip	Spiegeln
 Horizontal	Horizontal
 Vertical	Vertikal
@@ -2104,3 +2108,13 @@ Role	Funktion
 T H E  M O V I E	D E R  F I L M
 Alex Sample	Alex Muster
 1,000,000	1.000.000
+Auto	Auto
+Auto color	Auto-Farbe
+Auto color is analyzing …	Auto-Farbe analysiert …
+Color already balanced	Farbe ist bereits ausgewogen
+Scopes	Messanzeigen
+Translate captions …	Untertitel übersetzen …
+Translating captions …	Untertitel werden übersetzt …
+captions translated	Untertitel übersetzt
+OPUS-MT German ↔ English	OPUS-MT Deutsch ↔ Englisch
+Translate captions between German and English (OPUS-MT by Helsinki-NLP, University of Helsinki; German → English Apache-2.0, English → German CC-BY-4.0)	Untertitel zwischen Deutsch und Englisch übersetzen (OPUS-MT von Helsinki-NLP, Universität Helsinki; Deutsch → Englisch Apache-2.0, Englisch → Deutsch CC-BY-4.0)

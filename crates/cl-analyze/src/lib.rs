@@ -7,6 +7,7 @@
 //! - [`beats`]: beat detection (onsets + tempo grid)
 //! - [`track`]: motion tracking (template matching) → keyframes
 //! - [`reframe`]: auto reframe (image center of interest per point in time)
+//! - [`translate`]: caption translation German ↔ English with **OPUS-MT** (ONNX)
 //!
 //! Models are not bundled but downloaded on demand ([`CATALOG`]).
 
@@ -18,6 +19,7 @@ pub mod reframe;
 pub mod roto;
 pub mod scenes;
 pub mod track;
+pub mod translate;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -85,6 +87,24 @@ pub static CATALOG: &[ModelInfo] = &[
             ("sam2.1-tiny-512/onnx/pointer_tpos.onnx", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/sam2.1-tiny-512-fp16-pointer_tpos.onnx#sha256=3ab5bfce40ed01208301b2d8f596b9c9f7f493dcd7e09ef01ec22e5be3694bd7"),
             ("sam2.1-tiny-512/constants.json", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/sam2.1-tiny-512-fp16-constants.json#sha256=67583810f4b80b762285377a5cc1066bbe19cdf8ef7fc87ff6aa78fc79830ef2"),
             ("sam2.1-tiny-512/LICENSE.txt", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/sam2.1-LICENSE-Apache-2.0.txt#sha256=cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
+        ],
+    },
+    // export: Helsinki-NLP/opus-mt-de-en (Apache-2.0) and opus-mt-en-de (CC-BY-4.0) to ONNX with
+    // Optimum, int8, decoder embedding tied to its output layer; mirrored with NOTICE.txt (attribution)
+    ModelInfo {
+        id: "opus-mt",
+        name: "OPUS-MT German ↔ English",
+        about: "Translate captions between German and English (OPUS-MT by Helsinki-NLP, University of Helsinki; German → English Apache-2.0, English → German CC-BY-4.0)",
+        size_mb: 215,
+        files: &[
+            ("opus-mt/de-en-encoder.onnx", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/opus-mt-de-en-encoder-int8.onnx#sha256=52ace06c38ab19c542007761691bc6f395595510229bd25df025abad3613ab7e"),
+            ("opus-mt/de-en-decoder.onnx", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/opus-mt-de-en-decoder-int8.onnx#sha256=d1d7bcdca81a3ada1e7838d693f6fe23f1454d467b636f9333b13d7097dc7f11"),
+            ("opus-mt/en-de-encoder.onnx", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/opus-mt-en-de-encoder-int8.onnx#sha256=dd61414da0e819c8de6b913face9244910d697d4a0caf8c205ebfe83bb317aaf"),
+            ("opus-mt/en-de-decoder.onnx", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/opus-mt-en-de-decoder-int8.onnx#sha256=f455223ff316491facda8ec125e6d0ee481008794b1dfabb138dbe8a5f3148b5"),
+            ("opus-mt/de.spm", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/opus-mt-de.spm#sha256=bbd1f495eea99c8e21ae086d9146e0fa7b096c3dfdd9ba07ab8b631889df5c9b"),
+            ("opus-mt/en.spm", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/opus-mt-en.spm#sha256=678f2a1177d8389f67b66299762dcc4fc567e89b07e212ba91b0c56daecf47ce"),
+            ("opus-mt/vocab.json", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/opus-mt-vocab.json#sha256=ea442816fd11e6e95c1f4a7d76b2e5856f654915e0964bb537d4b1bdbb2c0e42"),
+            ("opus-mt/NOTICE.txt", "https://github.com/zqqqqx/cutline/releases/download/ci-tools/opus-mt-NOTICE.txt#sha256=78ac444fcc3c1b933a8002d0ce3bf50b9c0cd09149145c03b3a0459472323812"),
         ],
     },
     // Windows only (the settings leave it out elsewhere). Microsoft stopped the DirectML build of
@@ -174,6 +194,11 @@ impl Models {
         let d = self.dir.join(roto::MODEL_DIR);
         (d.join("constants.json").is_file() && roto::GRAPHS.iter().all(|g| d.join("onnx").join(format!("{g}.onnx")).is_file())).then_some(d)
     }
+    /// Folder of the translation models (all files of the package present)
+    pub fn opus_mt(&self) -> Option<PathBuf> {
+        let d = self.dir.join(translate::MODEL_DIR);
+        translate::FILES.iter().all(|f| d.join(f).is_file()).then_some(d)
+    }
     /// Folder with the DirectML build of the runtime and `DirectML.dll` (Windows only)
     pub fn gpu_runtime(&self) -> Option<PathBuf> {
         let d = self.dir.join("directml");
@@ -188,6 +213,7 @@ impl Models {
             "rvm" => self.rvm().is_some(),
             "sam2" => self.sam2().is_some(),
             "directml" => self.gpu_runtime().is_some(),
+            "opus-mt" => self.opus_mt().is_some(),
             _ => false,
         }
     }
@@ -272,15 +298,14 @@ pub fn ort_env(models: &Models) -> Result<&'static ort::environment::Environment
 }
 
 pub(crate) fn session(models: &Models, path: &Path) -> Result<ort::session::Session, String> {
+    session_threads(models, path, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(8))
+}
+
+pub(crate) fn session_threads(models: &Models, path: &Path, threads: usize) -> Result<ort::session::Session, String> {
     let env = ort_env(models)?;
     ort::session::Session::builder(env)
         .map_err(|e| e.to_string())?
-        .with_intra_threads(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8),
-        )
+        .with_intra_threads(threads)
         .map_err(|e| e.to_string())?
         .commit_from_file(path)
         .map_err(|e| format!("{}: {e}", path.display()))

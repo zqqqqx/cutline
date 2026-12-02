@@ -14,7 +14,7 @@
 //! back to their `xfade` fallback. Driver errors become `Err`, never a panic.
 
 mod layer;
-pub use layer::{blend_component, layer_pipeline, texture_layout, LAYER_WGSL};
+pub use layer::{blend_component, layer_pipeline, render_stack, texture_layout, LayerMesh, StackPipes, StackTargets, LAYER_WGSL, STACK_WGSL};
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};

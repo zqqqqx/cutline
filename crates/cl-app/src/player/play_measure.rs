@@ -323,6 +323,11 @@ fn drive_parts(mut project: Project, label: &str, start: Time, secs: f64, parts:
                         a.remix(project.clone());
                     }
                 }
+                Cmd::RetempoAudio { .. } => {
+                    if let Some(a) = &mut audio {
+                        a.retempo(project.clone(), core.rate());
+                    }
+                }
                 Cmd::PauseAudio => {
                     if !audio.as_ref().is_some_and(|a| a.pause()) {
                         core.stop();

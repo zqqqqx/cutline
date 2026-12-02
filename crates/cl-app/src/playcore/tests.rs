@@ -73,16 +73,25 @@ struct Aud {
     remixes: u32,
     /// Speed the running sound was mixed at (the driver reads it from the core on start)
     rate: f64,
+    /// Speed change in flight: (new speed, takes over from this wall time); the running sound plays on
+    retempo: Option<(f64, f64)>,
 }
 
 impl Aud {
     fn new() -> Self {
-        Self { st: AState::Off, latency: 0.1, fail: false, cut_at: None, starts: 0, remixes: 0, rate: 1.0 }
+        Self { st: AState::Off, latency: 0.1, fail: false, cut_at: None, starts: 0, remixes: 0, rate: 1.0, retempo: None }
     }
     fn input(&mut self, now: f64) -> AudioIn {
         if let AState::Prep { at, ready, anchor: Some(a) } = self.st {
             if now >= ready {
                 self.st = AState::Run { at, anchor: a, paused_at: None, paused: 0.0 };
+            }
+        }
+        // the new mix takes over at the place the running one has reached (the output runs, not paused)
+        if let (AState::Run { paused_at: None, .. }, Some((rate, ready))) = (self.st, self.retempo) {
+            if now >= ready {
+                let AudioIn::Running(at) = self.input_at(now) else { unreachable!() };
+                (self.st, self.rate, self.retempo) = (AState::Run { at, anchor: now, paused_at: None, paused: 0.0 }, rate, None);
             }
         }
         if matches!(self.st, AState::Run { .. }) && self.cut_at.is_some_and(|c| now >= c) {
@@ -92,12 +101,16 @@ impl Aud {
             AState::Off => AudioIn::None,
             AState::Prep { ready, .. } if now < ready => AudioIn::Loading,
             AState::Prep { .. } => AudioIn::Pending,
-            AState::Run { at, anchor, paused_at, paused } => {
-                let now = paused_at.unwrap_or(now);
-                AudioIn::Running(at + Time::from_secs_f64((now - anchor - paused) * self.rate))
-            }
+            AState::Run { .. } => self.input_at(now),
             AState::Failed => AudioIn::Failed,
             AState::Done => AudioIn::Finished,
+        }
+    }
+    /// Place of the running sound at `now` (without state changes)
+    fn input_at(&self, now: f64) -> AudioIn {
+        match self.st {
+            AState::Run { at, anchor, paused_at, paused } => AudioIn::Running(at + Time::from_secs_f64((paused_at.unwrap_or(now) - anchor - paused) * self.rate)),
+            _ => AudioIn::None,
         }
     }
     fn apply(&mut self, c: Cmd, now: f64) {
@@ -111,9 +124,10 @@ impl Aud {
                     *anchor = Some(now);
                 }
             }
-            Cmd::StopAudio => self.st = AState::Off,
+            Cmd::StopAudio => (self.st, self.retempo) = (AState::Off, None),
             // the running sound keeps playing (and keeps the clock) while the new mix is made
             Cmd::RemixAudio => self.remixes += 1,
+            Cmd::RetempoAudio { .. } => unreachable!("the driver decides (World::cmds)"),
             Cmd::PauseAudio => {
                 if let AState::Run { paused_at, .. } = &mut self.st {
                     *paused_at = Some(now);
@@ -230,9 +244,18 @@ impl World {
     }
     fn cmds(&mut self) {
         let now = self.now();
-        for c in self.core.cmds() {
+        for mut c in self.core.cmds() {
+            // like the app: running sound takes the new speed over a little later, otherwise start anew
+            if let Cmd::RetempoAudio { at, anchor } = c {
+                if matches!(self.aud.input(now), AudioIn::Running(_)) {
+                    self.aud.retempo = Some((self.core.rate(), now + self.aud.latency));
+                    continue;
+                }
+                c = Cmd::StartAudio { at, anchor };
+            }
             if matches!(c, Cmd::StartAudio { .. }) {
                 self.aud.rate = self.core.rate();
+                self.aud.retempo = None;
             }
             self.aud.apply(c, now);
         }
@@ -853,9 +876,9 @@ fn preview_speed_drives_clock_streams_and_sound() {
     let p = tick(&mut core, 3.0, p);
     assert!((p.as_secs_f64() - 1.0).abs() < 1e-6, "2 s at half speed = 1 s: {p:?}");
     core.cmds();
-    // hold: twice as fast from here, sound rebuilt at the place reached
+    // hold: twice as fast from here, sound rebuilt at the place reached (running sound plays on meanwhile)
     core.set_rate(2.0, 3.0);
-    assert_eq!(core.cmds(), vec![Cmd::StopAudio, Cmd::StartAudio { at: p, anchor: true }]);
+    assert_eq!(core.cmds(), vec![Cmd::RetempoAudio { at: p, anchor: true }]);
     let p = tick(&mut core, 4.0, p);
     assert!((p.as_secs_f64() - 3.0).abs() < 1e-6, "1 s at double speed = 2 s further: {p:?}");
     assert!(core.streaming(), "double speed still runs on streams");
@@ -932,6 +955,63 @@ fn speed_change_during_playback_keeps_the_quality() {
         assert!(w.core.pos().as_secs_f64() - w.last_frame[&1] < 0.1, "picture keeps up at {rate}");
     }
     assert_eq!(w.opens, 1, "the stream stays across the changes");
+    assert_eq!(w.aud.starts, 1, "the sound is never restarted for a speed change");
+}
+
+/// Speed change while the sound runs: the sound is not restarted; until the new mix takes over the clock
+/// (and the picture) keep the old speed, then go on at the new one from the place reached – no jump
+/// (`World::step` checks the clock never goes back). Quick changes in a row: the newest wins.
+#[test]
+fn speed_change_keeps_the_sound_and_the_clock_runs_on() {
+    let mut w = World::new(vec![clip(1, 0.0, 60.0)]);
+    w.play();
+    w.run(2.0, DT);
+    let p0 = w.core.pos().as_secs_f64();
+    let now = w.now();
+    w.core.set_rate(2.0, now);
+    w.cmds();
+    assert!(w.aud.retempo.is_some(), "change in flight");
+    w.run(w.aud.latency / 2.0, DT);
+    let p1 = w.core.pos().as_secs_f64();
+    assert!((p1 - p0 - w.aud.latency / 2.0).abs() < 0.03, "old speed until the takeover: {p0} → {p1}");
+    w.run(1.0, DT);
+    let p2 = w.core.pos().as_secs_f64();
+    assert!((p2 - p1 - (w.aud.latency / 2.0 + 2.0 * (1.0 - w.aud.latency / 2.0))).abs() < 0.05, "then double speed: {p1} → {p2}");
+    assert!(p2 - w.last_frame[&1] < 0.1, "picture keeps up");
+    // hold and release quickly, then a menu click: only the newest speed is taken over
+    for rate in [1.0, 0.5, 1.5] {
+        let now = w.now();
+        w.core.set_rate(rate, now);
+        w.cmds();
+        w.run(DT, DT);
+    }
+    assert_eq!(w.aud.retempo.map(|r| r.0), Some(1.5), "newest waits, older ones dropped");
+    w.run(1.0, DT);
+    assert_eq!((w.aud.rate, w.aud.retempo), (1.5, None));
+    let p3 = w.core.pos().as_secs_f64();
+    w.run(1.0, DT);
+    assert!((w.core.pos().as_secs_f64() - p3 - 1.5).abs() < 0.03, "runs at 1.5×");
+    assert_eq!((w.aud.starts, w.opens), (1, 1), "neither sound nor stream restarted");
+}
+
+/// A jump while a speed change is in flight: sound starts anew at the jump target at the new speed,
+/// the change in flight is dropped (it belonged to the old place).
+#[test]
+fn seek_cancels_a_pending_speed_change() {
+    let mut w = World::new(vec![clip(1, 0.0, 60.0)]);
+    w.play();
+    w.run(1.0, DT);
+    let now = w.now();
+    w.core.set_rate(2.0, now);
+    w.cmds();
+    assert!(w.aud.retempo.is_some());
+    w.playhead = Time::from_secs_f64(20.0);
+    w.step(DT);
+    assert_eq!((w.aud.retempo, w.aud.starts, w.aud.rate), (None, 2, 2.0), "new sound at the target, at the new speed");
+    w.run(1.0, DT);
+    let p = w.core.pos().as_secs_f64();
+    w.run(1.0, DT);
+    assert!((w.core.pos().as_secs_f64() - p - 2.0).abs() < 0.03, "double speed from the target");
 }
 
 #[test]

@@ -717,16 +717,18 @@ dependencies = [
 
 [[package]]
 name = "cl-analyze"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "cl-media",
  "ort",
+ "sentencepiece-rust",
+ "serde_json",
  "tempfile",
 ]
 
 [[package]]
 name = "cl-app"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "bytemuck",
  "cl-analyze",
@@ -760,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "cl-core"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -770,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "cl-epidemic"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "base64",
  "getrandom 0.2.17",
@@ -783,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "cl-export"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "cl-core",
  "cl-fonts",
@@ -797,7 +799,7 @@ dependencies = [
 
 [[package]]
 name = "cl-fonts"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "flate2",
  "rustybuzz",
@@ -809,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "cl-fx"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "cl-core",
  "cl-media",
@@ -819,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "cl-gpu"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "cl-core",
  "cl-fx",
@@ -831,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "cl-i18n"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "fluent-bundle",
  "unic-langid",
@@ -839,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "cl-import"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "cl-core",
  "cl-export",
@@ -852,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "cl-mcp"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "cl-core",
  "cl-fonts",
@@ -864,7 +866,7 @@ dependencies = [
 
 [[package]]
 name = "cl-media"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "cl-core",
  "log",
@@ -876,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "cl-plugin"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "serde",
  "tempfile",
@@ -887,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "cl-update"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3569,6 +3571,12 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+
+[[package]]
+name = "sentencepiece-rust"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60f271394c88f9c091ea275db6ed526566bb40a232e64dfe702c66cf47c3dee6"
 
 [[package]]
 name = "serde"

@@ -1,11 +1,15 @@
 //! Captions: style presets (line length, font, position, animation), manual creation and
-//! editing (text, duration, merge), find & replace, style/splitting for all.
+//! editing (text, duration, merge), find & replace, style/splitting for all, translation.
 
 use cl_core::*;
 use eframe::egui::{self, pos2, vec2, Color32, Rect, RichText};
 
 use crate::app::{App, ClipTab};
+use crate::tasks::TaskDone;
 use crate::theme::{self, icon};
+
+/// Task key of the caption translation
+const TRANSLATE_TASK: &str = "translate-captions";
 
 /// Name of the track captions go to
 pub const TRACK_NAME: &str = cl_core::legacy::CAPTION_TRACK;
@@ -622,7 +626,9 @@ impl App {
                 {
                     self.resegment_captions(items);
                 }
+                self.translate_menu(ui, items);
             });
+            translate_bar(ui, self);
         }
         ui.add_space(4.0);
         let shown = self.caption_list(ui.ctx(), &q).shown;
@@ -861,6 +867,107 @@ impl App {
     }
 }
 
+impl App {
+    /// „Translate captions …“ with the installed directions; without the model it opens the model
+    /// download (Settings → Models). Hidden while a translation runs (its bar shows below).
+    fn translate_menu(&mut self, ui: &mut egui::Ui, items: &[Clip]) {
+        if self.tasks.running(TRANSLATE_TASK).is_some() {
+            return;
+        }
+        let label = format!("{}  {}", icon::TRANSLATE, crate::tr("Translate captions …"));
+        let m = self.models();
+        if !(m.installed("onnxruntime") && m.installed("opus-mt")) {
+            if ui.add(theme::ghost(label)).clicked() {
+                self.need_models(&["onnxruntime", "opus-mt"]);
+            }
+            return;
+        }
+        ui.menu_button(label, |ui| {
+            for (from, to) in cl_analyze::translate::PAIRS {
+                let name = format!("{} → {}", crate::tr(lang_name(from)), crate::tr(lang_name(to)));
+                if crate::timeline::menu_item(ui, "", &name, "") {
+                    self.start_translation(ui.ctx(), items, from, to);
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    fn start_translation(&mut self, ctx: &egui::Context, items: &[Clip], from: &'static str, to: &'static str) {
+        let clips = items.to_vec();
+        let segs: Vec<cl_analyze::asr::Segment> = clips
+            .iter()
+            .map(|c| cl_analyze::asr::Segment { start: c.start.as_secs_f64(), end: c.end().as_secs_f64(), text: text_of(c), words: Vec::new() })
+            .collect();
+        let models = self.models();
+        self.tasks.spawn(ctx, TRANSLATE_TASK, "Translating captions …", move |p, cancel| {
+            match cl_analyze::translate::translate(&models, &segs, from, to, p, cancel) {
+                Ok(texts) => TaskDone::Run(Box::new(move |app: &mut App| {
+                    let n = app.add_translated(&clips, &texts, to);
+                    app.toast(format!("{} {n} {}", icon::CHECK, crate::tr("captions translated")));
+                })),
+                Err(_) if cancel.load(std::sync::atomic::Ordering::Relaxed) => TaskDone::Run(Box::new(|_| {})),
+                Err(e) => TaskDone::Failed(format!("Translation: {e}")),
+            }
+        });
+    }
+
+    /// The translated captions on a new, hidden track as one undo step: each a copy of its original with
+    /// the new text, without karaoke timing and word colors; the originals stay as they are and stay the
+    /// shown ones (the copies lie at the same place: both shown would overlap, and a subtitle file
+    /// follows the shown tracks). The track's eye switches the language.
+    fn add_translated(&mut self, clips: &[Clip], texts: &[String], lang: &str) -> usize {
+        self.one_step(|app| {
+            let index = app.project.timeline.tracks.len();
+            let Some(OpOutput::Track(t)) = app.apply(EditOp::InsertTrack { index, kind: TrackKind::Text }) else {
+                return 0;
+            };
+            // another name than the caption track: the list and „Split again“ keep to the original
+            let name = format!("{} ({})", crate::tr(TRACK_NAME), crate::tr(lang_name(lang)));
+            app.apply(EditOp::RenameTrack { track: t, name: Some(name) });
+            app.apply(EditOp::SetTrackFlags { track: t, locked: false, hidden: true, muted: false });
+            let ops: Vec<EditOp> = clips
+                .iter()
+                .zip(texts)
+                .map(|(c, text)| {
+                    let mut n = c.clone();
+                    n.id = ClipId::new();
+                    n.group = None;
+                    if let ClipContent::Text(s) = &mut n.content {
+                        s.text = text.clone();
+                        s.karaoke = None;
+                        s.colors.clear();
+                    }
+                    EditOp::AddClip { track: Some(t), clip: n }
+                })
+                .collect();
+            let n = ops.len();
+            if app.apply_batch(ops).is_some() { n } else { 0 }
+        })
+    }
+}
+
+/// Language name for the language codes of the translation models
+fn lang_name(code: &str) -> &'static str {
+    match code {
+        "de" => "German",
+        _ => "English",
+    }
+}
+
+/// Progress and cancel of a running translation (as the transcription shows them)
+fn translate_bar(ui: &mut egui::Ui, app: &App) {
+    let Some(t) = app.tasks.running(TRANSLATE_TASK) else { return };
+    ui.horizontal(|ui| {
+        let (r, _) = ui.allocate_exact_size(vec2((ui.available_width() - 36.0).max(20.0), 3.0), egui::Sense::hover());
+        crate::widgets::task_line(ui.painter(), egui::Id::new(("task", t.id)), r, t.progress());
+        if theme::icon_button(ui, icon::X, "Cancel", true, false).clicked() {
+            t.cancel();
+        }
+    });
+    ui.label(RichText::new(crate::tr(&t.label)).small().color(theme::TEXT_DIM()));
+}
+
 /// Captions sorted by start and the positions of those matching the search, see [`App::caption_list`]
 #[derive(Clone, Default)]
 pub struct CapList {
@@ -1063,6 +1170,45 @@ pub(crate) mod tests {
         assert_eq!(app.doc.lock().unwrap().undo_entries().len(), steps + 1, "one undo step");
         app.undo();
         assert!(app.doc.lock().unwrap().project() == &before, "undo removes the captions and their track");
+    }
+
+    /// Translated captions land on a second track with the original timing as ONE undo step: plain
+    /// (no karaoke times, no word colors), the original captions and their list stay as they were.
+    #[test]
+    fn translation_adds_a_second_track_in_one_undo_step() {
+        let mut app = crate::saving::tests::test_app();
+        app.set_doc(Project::new("k"));
+        app.settings.caption_preset = "karaoke".into();
+        let seg = |a: f64, b: f64, t: &str| cl_analyze::asr::Segment { start: a, end: b, text: t.into(), words: vec![a, a + 0.3] };
+        app.add_caption_segments(&[seg(1.0, 2.0, "Hallo Welt"), seg(2.0, 3.5, "wie geht's")], Time::ZERO);
+        let mut c = app.caption_clips()[0].clone();
+        if let ClipContent::Text(s) = &mut c.content {
+            s.set_char_colors(&[Some([255, 0, 0, 255]); 5]);
+        }
+        app.apply(EditOp::ReplaceClip { clip: c });
+        let before = app.doc.lock().unwrap().project().clone();
+        let steps = app.doc.lock().unwrap().undo_entries().len();
+        let originals = app.caption_clips();
+        assert_eq!(app.add_translated(&originals, &["Hello world".into(), "how are you".into()], "en"), 2);
+        assert_eq!(app.doc.lock().unwrap().undo_entries().len(), steps + 1, "one undo step");
+        let tracks = &app.project.timeline.tracks;
+        assert_eq!(tracks.len(), 2);
+        let new = tracks.last().unwrap();
+        assert_eq!(new.name.as_deref(), Some("Captions (English)"));
+        assert_eq!(app.caption_clips(), originals, "the caption list keeps to the original track");
+        for (n, o) in new.clips.iter().zip(&originals) {
+            let ClipContent::Text(s) = &n.content else { panic!() };
+            assert!(s.karaoke.is_none() && s.colors.is_empty(), "plain text");
+            assert_eq!((n.start, n.duration), (o.start, o.duration));
+            assert_ne!(n.id, o.id);
+        }
+        assert_eq!(new.clips.iter().map(text_of).collect::<Vec<_>>(), ["Hello world", "how are you"]);
+        // hidden: not drawn over the originals, and the subtitle file holds one language
+        assert!(new.hidden);
+        let srt = cl_export::to_srt(&app.project);
+        assert!(srt.contains("Hallo Welt") && !srt.contains("Hello world"), "{srt}");
+        app.undo();
+        assert!(app.doc.lock().unwrap().project() == &before, "undo removes the track and its captions");
     }
 
     /// A line whose length rounds to 0 µs must not fail the whole batch (no captions at all)

@@ -979,9 +979,9 @@ fn blend_place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, m:
     let (a, b, bw, nt) = (ctx.label("ba"), ctx.label("bb"), ctx.label("bw"), ctx.label("bn"));
     ctx.graph.push(format!("[{cur}]split=2[{a}][{b}]"));
     ctx.graph.push(format!("[{b}]trim=start_frame={n0m}:end_frame={n1},setpts=PTS-STARTPTS,format={rgb}[{bw}]"));
-    let neutral = if m.neutral() > 0.5 { "white" } else { "black" };
+    let neutral = (m.neutral() * 255.0).round() as u8;
     ctx.graph.push(format!(
-        "color=c={neutral}:s={}x{}:r={},trim=end_frame={},format=gbrp[{nt}]",
+        "color=c=0x{neutral:02x}{neutral:02x}{neutral:02x}:s={}x{}:r={},trim=end_frame={},format=gbrp[{nt}]",
         ctx.w,
         ctx.h,
         ctx.fps,
@@ -998,19 +998,9 @@ fn blend_place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, m:
         Some(normal) => place(ctx, &a, normal, start, end, ":format=auto"),
         None => a,
     };
-    let mode = match m {
-        Blend::Normal => "normal",
-        Blend::Multiply => "multiply",
-        Blend::Screen => "screen",
-        Blend::Add => "addition",
-        Blend::Darken => "darken",
-        Blend::Lighten => "lighten",
-    };
     let (ty, pre, pad, win, out) = (ctx.label("bt"), ctx.label("bp"), ctx.label("bpad"), ctx.label("bwin"), ctx.label("base"));
     ctx.graph.push(format!("[{top}]format={rgb}[{ty}]"));
-    // the alpha of the image below stays
-    let keep_alpha = if ctx.alpha { ":c3_opacity=0" } else { "" };
-    ctx.graph.push(format!("[{bw}][{ty}]blend=all_mode={mode}{keep_alpha},format=rgba,setsar=1[{pre}]"));
+    ctx.graph.push(format!("[{bw}][{ty}]{},format=rgba,setsar=1[{pre}]", blend_filter(m, ctx.alpha)));
     // blank frames before it from their own source (see `effect_layer`)
     if n0m > 0 {
         ctx.graph.push(format!(
@@ -1028,6 +1018,30 @@ fn blend_place(ctx: &mut Ctx, cur: &str, sp: &Sprite, start: Time, end: Time, m:
         f((n1 as f64 - 0.5) * fd)
     ));
     out
+}
+
+/// Filter mixing the image below (first input, 8-bit planar RGB) with the faded sprite as
+/// [`Blend::mix`]. FFmpeg's own `blend` modes where they are exact; Overlay and Soft light as `lut2`
+/// with the formula (FFmpeg's softlight is not the W3C one, up to 31 levels off; its overlay
+/// truncates, up to 2), rounded. With `alpha` the alpha below stays.
+fn blend_filter(m: Blend, alpha: bool) -> String {
+    let expr = match m {
+        Blend::Overlay => "if(lte(x,127.5),2*x*y/255,255-2*(255-x)*(255-y)/255)+0.5",
+        Blend::SoftLight => "if(lte(y,127.5),x-(255-2*y)*x*(255-x)/65025,x+(2*y-255)*(if(lte(x,63.75),((16*x/255-12)*x/255+4)*x,sqrt(x*255))-x)/255)+0.5",
+        _ => {
+            let mode = match m {
+                Blend::Multiply => "multiply",
+                Blend::Screen => "screen",
+                Blend::Add => "addition",
+                Blend::Darken => "darken",
+                Blend::Lighten => "lighten",
+                Blend::Difference => "difference",
+                _ => "normal",
+            };
+            return format!("blend=all_mode={mode}{}", if alpha { ":c3_opacity=0" } else { "" });
+        }
+    };
+    format!("lut2=c0='{expr}':c1='{expr}':c2='{expr}'{}", if alpha { ":c3=x" } else { "" })
 }
 
 /// Effect/filter element: copy the whole image up to here, apply the effect (optionally only
@@ -1722,3 +1736,59 @@ pub(crate) fn limiter() -> String {
 
 /// Peak after mixing; margin to −1 dBFS because AAC/MP3 overshoot slightly when encoding.
 pub(crate) const LIMIT_DB: f64 = -1.5;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The filters on flat 8-bit RGB colours with the real FFmpeg: per channel what `Blend::mix` says
+    /// (opaque sprite, and the mode's neutral colour as the export's empty sprite frame gives it).
+    #[test]
+    fn blend_filters_compute_the_formula() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let colors: [[u8; 3]; 5] = [[30, 64, 100], [128, 200, 240], [12, 127, 255], [250, 0, 190], [127, 63, 64]];
+        let dir = tempfile::tempdir().unwrap();
+        let mut bad = Vec::new();
+        // the older modes are covered by tests/blend_modes.rs; these are new or replaced by `lut2`
+        for m in Blend::ALL.into_iter().filter(|m| m.reads_backdrop()) {
+            let n = (m.neutral() * 255.0).round() as u8;
+            // every (backdrop, sprite) pair as one pixel of a row: one FFmpeg run per mode
+            let pairs: Vec<([u8; 3], [u8; 3])> = colors.iter().flat_map(|d| colors.into_iter().chain([[n; 3]]).map(|s| (*d, s))).collect();
+            let (a, b) = (dir.path().join("a.rgb"), dir.path().join("b.rgb"));
+            std::fs::write(&a, pairs.iter().flat_map(|p| p.0).collect::<Vec<u8>>()).unwrap();
+            std::fs::write(&b, pairs.iter().flat_map(|p| p.1).collect::<Vec<u8>>()).unwrap();
+            for alpha in [false, true] {
+                let fmt = if alpha { "gbrap" } else { "gbrp" };
+                let raw = ["-f", "rawvideo", "-pix_fmt", "rgb24", "-video_size"];
+                let o = cl_media::ffmpeg_command()
+                    .unwrap()
+                    .args(["-v", "error", "-nostdin"])
+                    .args(raw)
+                    .arg(format!("{}x1", pairs.len()))
+                    .arg("-i")
+                    .arg(&a)
+                    .args(raw)
+                    .arg(format!("{}x1", pairs.len()))
+                    .arg("-i")
+                    .arg(&b)
+                    .arg("-filter_complex")
+                    .arg(format!("[0]format={fmt}[d];[1]format={fmt}[s];[d][s]{},format=rgb24", blend_filter(m, alpha)))
+                    .args(["-frames:v", "1", "-f", "rawvideo", "-"])
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{m:?}: {}", String::from_utf8_lossy(&o.stderr));
+                for (i, (d, s)) in pairs.iter().enumerate() {
+                    for k in 0..3 {
+                        let (got, want) = (o.stdout[i * 3 + k] as f32, m.mix(d[k] as f32 / 255.0, s[k] as f32 / 255.0, 1.0) * 255.0);
+                        if (got - want).abs() > 1.0 {
+                            bad.push(format!("{m:?} alpha {alpha} d {d:?} s {s:?}: channel {k} got {got} want {want:.2}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+}

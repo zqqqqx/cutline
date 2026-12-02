@@ -47,11 +47,10 @@ pub struct AudioPlayer {
     peaks: Arc<[AtomicU32; 2]>,
     /// Sample rate of the output device
     rate: u32,
-    /// Sample frames per timeline second (`rate` / preview speed): the unit of windows and clock
-    tl_rate: u32,
-    pub start: Time,
-    /// Newest audible state waiting for its rebuild ([`Self::remix`])
-    queued: Option<Project>,
+    /// Preview speed of the newest mix started; the clock follows the mix that plays ([`Clock`])
+    tempo: f64,
+    /// Newest audible state with its preview speed, waiting for its rebuild ([`Self::remix`], [`Self::retempo`])
+    queued: Option<(Project, f64)>,
     /// Start of the rebuild in flight (perf log)
     remix_t0: Option<Instant>,
 }
@@ -71,9 +70,30 @@ struct Shared {
     /// All started FFmpeg processes (killed on stop so blocked readers get free)
     kids: Mutex<Vec<Arc<Mutex<Child>>>>,
     first_sound: OnceLock<Instant>,
-    /// Sample rate of the output device and preview speed (pitch kept): what FFmpeg mixes with
+    /// Sample rate of the output device: what FFmpeg mixes with
     dev_rate: u32,
-    tempo: f64,
+}
+
+/// Sample frames per timeline second at preview speed `tempo` (pitch kept)
+fn tl_rate(rate: u32, tempo: f64) -> u32 {
+    // shortcut: rounded to whole frames (exact for the offered speeds at 44.1 and 48 kHz), upgrade if odd device rates drift audibly
+    (rate as f64 / tempo.clamp(0.25, 4.0)).round() as u32
+}
+
+/// Audio clock piece of the playing mix: output frame `frame` is timeline time `time`, from there
+/// `tl_rate` frames per timeline second. A mix at another preview speed starts a new piece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Clock {
+    frame: u64,
+    time: Time,
+    tl_rate: u32,
+}
+
+impl Clock {
+    /// Timeline time at output frame `f` (not before the piece starts)
+    fn at(&self, f: u64) -> Time {
+        self.time + Time((f.saturating_sub(self.frame) as u128 * 1_000_000 / self.tl_rate.max(1) as u128) as i64)
+    }
 }
 
 /// Chosen output device (name); `None` = system default
@@ -238,8 +258,11 @@ struct Out {
     underrun_frames: u64,
     /// current playback gain (glides to [`GAIN`])
     gain: f32,
-    /// Feed generation that fills `buf` (a rebuilt mix gets the next one)
+    /// Feed generation that fills `buf` and the last one handed out (a rebuilt mix gets the next one)
     gen: u64,
+    last_gen: u64,
+    /// Clock piece of the mix in `buf`
+    clock: Clock,
     /// Rebuilt mix being prepared beside the running one
     alt: Option<Alt>,
     /// Rest of the old mix during the crossfade, remaining and total crossfade frames
@@ -248,17 +271,23 @@ struct Out {
     xf_len: u32,
 }
 
-/// Rebuilt mix (audible change during playback): its samples start at output frame `at`.
+/// Rebuilt mix (audible change or preview speed during playback): its first sample is the timeline
+/// time of output frame `at` (requested there), from there `tl_rate` frames per timeline second;
+/// `taken` of its frames are discarded already.
 struct Alt {
     gen: u64,
     at: u64,
     buf: VecDeque<f32>,
+    tl_rate: u32,
+    taken: u64,
 }
 
 impl Out {
     fn new(phase: Phase, rate: u32) -> Self {
         Self {
             gen: 0,
+            last_gen: 0,
+            clock: Clock { frame: 0, time: Time::ZERO, tl_rate: rate },
             alt: None,
             xf_old: VecDeque::new(),
             xf: 0,
@@ -348,17 +377,25 @@ impl Out {
         real
     }
 
-    /// Rebuilt mix: discard its frames the output has already passed; once it holds the frames from
-    /// `played` on (at least a block and the crossfade), it becomes the playing one – no gap, no jump.
+    /// Rebuilt mix: discard its frames the output has already passed (the timeline time the playing mix
+    /// has reached, on the rebuilt mix's own grid, rounded up: less than one frame); once it holds the
+    /// frames from there on (at least a block and the crossfade), it becomes the playing one – no gap,
+    /// no jump, the clock goes on at the rebuilt mix's preview speed.
     fn take_alt(&mut self, n: usize) {
         let Some(a) = &mut self.alt else { return };
-        let drop = self.played.saturating_sub(a.at).min(a.buf.len() as u64 / 2);
+        let k = (self.played.saturating_sub(a.at) as u128 * a.tl_rate as u128).div_ceil(self.clock.tl_rate.max(1) as u128) as u64;
+        let drop = k.saturating_sub(a.taken).min(a.buf.len() as u64 / 2);
         a.buf.drain(..drop as usize * 2);
-        a.at += drop;
-        if self.closing.is_some() || a.at != self.played || a.buf.len() / 2 < n.max(self.xf_len as usize) {
+        a.taken += drop;
+        if self.closing.is_some() || a.taken != k || a.buf.len() / 2 < n.max(self.xf_len as usize) {
             return;
         }
         let a = self.alt.take().expect("checked above");
+        if a.tl_rate != self.clock.tl_rate {
+            // µs rounded up: the clock never goes back at the takeover
+            let time = self.clock.at(a.at) + Time((k as u128 * 1_000_000).div_ceil(a.tl_rate as u128) as i64);
+            self.clock = Clock { frame: self.played, time, tl_rate: a.tl_rate };
+        }
         self.xf_old = std::mem::replace(&mut self.buf, a.buf);
         self.gen = a.gen;
         self.xf = self.xf_len;
@@ -407,11 +444,11 @@ impl Drop for Win {
 /// or the scrub thread that keeps the sound until the end), and from `cl-audio-feed`, which lives
 /// until the sound ends – important on Linux: `PR_SET_PDEATHSIG` ends the child with the
 /// *starting thread* (see `cl_media::proc`), not only with the process.
-/// `rate`: sample frames per timeline second (see `AudioPlayer::tl_rate`).
-fn open_window(project: &Project, plan: WindowPlan, rate: u32, shared: &Arc<Shared>) -> Result<Win, String> {
+/// `rate`: sample frames per timeline second at preview speed `tempo` (see [`tl_rate`]).
+fn open_window(project: &Project, plan: WindowPlan, rate: u32, tempo: f64, shared: &Arc<Shared>) -> Result<Win, String> {
     // at another speed `atempo` settles a few ms: mix a little further, the surplus is discarded
-    let tail = if (shared.tempo - 1.0).abs() > 1e-6 { Time(TEMPO_TAIL_MS as i64 * 1000) } else { Time::ZERO };
-    let (mut child, workdir) = cl_export::spawn_audio_window_tempo(project, plan.mix_from, plan.mix_to + tail, shared.dev_rate, shared.tempo)
+    let tail = if (tempo - 1.0).abs() > 1e-6 { Time(TEMPO_TAIL_MS as i64 * 1000) } else { Time::ZERO };
+    let (mut child, workdir) = cl_export::spawn_audio_window_tempo(project, plan.mix_from, plan.mix_to + tail, shared.dev_rate, tempo)
         .map_err(|e| e.to_string())?;
     cl_media::raise_priority(&child);
     let mut stdout = child.stdout.take().ok_or("no stdout")?;
@@ -474,7 +511,7 @@ fn open_window(project: &Project, plan: WindowPlan, rate: u32, shared: &Arc<Shar
 
 /// Fetches window after window into the output buffer of generation `gen` (at most `max_buffered`
 /// samples ahead); ends when a rebuilt mix has replaced it.
-fn feed(project: Project, from: Time, rate: u32, shared: Arc<Shared>, mut cur: Win, gen: u64) {
+fn feed(project: Project, from: Time, rate: u32, tempo: f64, shared: Arc<Shared>, mut cur: Win, gen: u64) {
     let end = project.duration();
     let max_buffered = rate as usize * 2; // 1 s stereo
     let mut next: Option<Win> = None;
@@ -483,7 +520,7 @@ fn feed(project: Project, from: Time, rate: u32, shared: Arc<Shared>, mut cur: W
     while !shared.stop.load(Ordering::Relaxed) {
         if next.is_none() && prepare_next(moved, cur.plan.frames, rate) {
             if let Some(plan) = window_plan(from, end, rate, k + 1) {
-                match open_window(&project, plan, rate, &shared) {
+                match open_window(&project, plan, rate, tempo, &shared) {
                     Ok(w) => next = Some(w),
                     Err(e) => {
                         log::warn!("Audio: {e}");
@@ -542,6 +579,34 @@ fn feed(project: Project, from: Time, rate: u32, shared: Arc<Shared>, mut cur: W
     } else if o.alt.as_ref().is_some_and(|a| a.gen == gen) {
         // rebuild failed: the running mix stays, a waiting one may start
         o.alt = None;
+    }
+}
+
+/// Mix `p` at preview speed `tempo` beside the running sound from the timeline time the output has
+/// reached; it takes over in [`Out::take_alt`]. Replaces a rebuild still on its way.
+fn start_alt(shared: &Arc<Shared>, p: Project, tempo: f64) -> Result<(), String> {
+    let rate = tl_rate(shared.dev_rate, tempo);
+    let (at, from) = {
+        let o = shared.out.lock().unwrap();
+        (o.played, o.clock.at(o.played))
+    };
+    // at the project end: nothing left to mix
+    let Some(plan) = window_plan(from, p.duration(), rate, 0) else { return Ok(()) };
+    let first = open_window(&p, plan, rate, tempo, shared)?;
+    let gen = {
+        let mut o = shared.out.lock().unwrap();
+        o.last_gen += 1;
+        let gen = o.last_gen;
+        o.alt = Some(Alt { gen, at, buf: VecDeque::new(), tl_rate: rate, taken: 0 });
+        gen
+    };
+    let sh = shared.clone();
+    match std::thread::Builder::new().name("cl-audio-feed".into()).spawn(move || feed(p, from, rate, tempo, sh, first, gen)) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            shared.out.lock().unwrap().alt = None;
+            Err(e.to_string())
+        }
     }
 }
 
@@ -624,12 +689,13 @@ impl AudioPlayer {
         let channels = config.as_ref().map_or(2, |c| c.channels() as usize);
 
         let tempo = tempo.clamp(0.25, 4.0);
-        // shortcut: rounded to whole frames (exact for the offered speeds at 44.1 and 48 kHz), upgrade if odd device rates drift audibly
-        let tl_rate = (rate as f64 / tempo).round() as u32;
+        let tl_rate = tl_rate(rate, tempo);
         let end = project.duration();
         let plan = window_plan(from, end, tl_rate, 0).ok_or_else(|| cl_export::ExportError::Empty.to_string())?;
+        let mut out = Out::new(if synced { Phase::Waiting } else { Phase::Free }, rate);
+        out.clock = Clock { frame: 0, time: from, tl_rate };
         let shared = Arc::new(Shared {
-            out: Mutex::new(Out::new(if synced { Phase::Waiting } else { Phase::Free }, rate)),
+            out: Mutex::new(out),
             played: AtomicU64::new(0),
             cb_ns: AtomicU64::new(0),
             cb_frames: AtomicU64::new(0),
@@ -640,14 +706,13 @@ impl AudioPlayer {
             kids: Mutex::new(Vec::new()),
             first_sound: OnceLock::new(),
             dev_rate: rate,
-            tempo,
         });
-        let first = open_window(&project, plan, tl_rate, &shared)?;
+        let first = open_window(&project, plan, tl_rate, tempo, &shared)?;
         {
             let (p, sh) = (project.into_owned(), shared.clone());
             std::thread::Builder::new()
                 .name("cl-audio-feed".into())
-                .spawn(move || feed(p, from, tl_rate, sh, first, 0))
+                .spawn(move || feed(p, from, tl_rate, tempo, sh, first, 0))
                 .map_err(|e| e.to_string())?;
         }
 
@@ -680,7 +745,7 @@ impl AudioPlayer {
                     }
                 })
                 .map_err(|e| e.to_string())?;
-            return Ok(Self { ctl, failed, shared, peaks, rate, tl_rate, start: from, queued: None, remix_t0: None });
+            return Ok(Self { ctl, failed, shared, peaks, rate, tempo, queued: None, remix_t0: None });
         };
         let out = move || -> Result<(), String> {
             let err = |e| log::warn!("Audio: {e}");
@@ -748,7 +813,7 @@ impl AudioPlayer {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { ctl, failed, shared, peaks, rate, tl_rate, start: from, queued: None, remix_t0: None })
+        Ok(Self { ctl, failed, shared, peaks, rate, tempo, queued: None, remix_t0: None })
     }
 
     /// Release the clock: time runs from `at`; sound comes in at the then current place.
@@ -763,7 +828,19 @@ impl AudioPlayer {
     /// with a crossfade at the frame the output has reached then (no gap, clock goes on). At most one
     /// rebuild in flight; meanwhile only the newest state waits ([`Self::poll`]).
     pub fn remix(&mut self, project: Project) {
-        self.queued = Some(project);
+        // at the preview speed of the newest change (a speed change may still be waiting)
+        let tempo = self.queued.as_ref().map_or(self.tempo, |q| q.1);
+        self.queued = Some((project, tempo));
+        self.poll();
+    }
+
+    /// Preview speed change during playback: the running sound plays on at its speed until the mix at
+    /// `tempo` is ready, then it takes over with a crossfade at the timeline time reached (no gap, the
+    /// clock goes on at the new speed). A rebuild still on its way is dropped: the newest change wins.
+    pub fn retempo(&mut self, project: Project, tempo: f64) {
+        self.shared.out.lock().unwrap().alt = None;
+        self.remix_t0 = None;
+        self.queued = Some((project, tempo.clamp(0.25, 4.0)));
         self.poll();
     }
 
@@ -777,29 +854,13 @@ impl AudioPlayer {
                 crate::applog::perf_line!("perf: sound remixed, taken over after {:.0} ms (without gap)", t0.elapsed().as_secs_f64() * 1000.0);
             }
         }
-        let Some(p) = self.queued.take() else { return };
-        let at = self.shared.out.lock().unwrap().played;
-        // `at` frames after `start` (sub-microsecond rounding, far below one sample)
-        let from = self.start + Time((at as u128 * 1_000_000 / self.tl_rate.max(1) as u128) as i64);
-        let Some(plan) = window_plan(from, p.duration(), self.tl_rate, 0) else { return };
-        let first = match open_window(&p, plan, self.tl_rate, &self.shared) {
-            Ok(w) => w,
-            Err(e) => return log::warn!("Audio: {e}"),
-        };
-        let gen = {
-            let mut o = self.shared.out.lock().unwrap();
-            let gen = o.gen + 1;
-            o.alt = Some(Alt { gen, at, buf: VecDeque::new() });
-            gen
-        };
-        let (sh, rate) = (self.shared.clone(), self.tl_rate);
-        let spawned = std::thread::Builder::new().name("cl-audio-feed".into()).spawn(move || feed(p, from, rate, sh, first, gen));
-        match spawned {
-            Ok(_) => self.remix_t0 = Some(Instant::now()),
-            Err(e) => {
-                self.shared.out.lock().unwrap().alt = None;
-                log::warn!("Audio: {e}");
+        let Some((p, tempo)) = self.queued.take() else { return };
+        match start_alt(&self.shared, p, tempo) {
+            Ok(()) => {
+                self.tempo = tempo;
+                self.remix_t0 = Some(Instant::now());
             }
+            Err(e) => log::warn!("Audio: {e}"),
         }
     }
 
@@ -826,6 +887,8 @@ impl AudioPlayer {
     /// Current playback position by audio clock (smooth between output callbacks).
     pub fn position(&self) -> Time {
         let sh = &self.shared;
+        // under the lock: clock piece and `played` belong to the same output block
+        let o = sh.out.lock().unwrap();
         let played = sh.played.load(Ordering::Relaxed);
         let frames = if sh.running.load(Ordering::Acquire) {
             let since = sh.base.elapsed().saturating_sub(Duration::from_nanos(sh.cb_ns.load(Ordering::Relaxed)));
@@ -833,7 +896,7 @@ impl AudioPlayer {
         } else {
             played
         };
-        self.start + Time::from_secs_f64(frames as f64 / self.tl_rate as f64)
+        o.clock.at(frames)
     }
 
     /// Peak level (0…1+) left/right since the last call
@@ -1057,7 +1120,7 @@ mod tests {
         feed_ramp(&mut o, 1, 400); // old mix: frame i = i (never 0)
         let mut v = take(&mut o, 100, 0);
         // remix requested at frame 100; FFmpeg needs a while, the old mix keeps playing
-        o.alt = Some(Alt { gen: 1, at: o.played, buf: VecDeque::new() });
+        o.alt = Some(Alt { gen: 1, at: o.played, buf: VecDeque::new(), tl_rate: 1000, taken: 0 });
         for _ in 0..6 {
             v.extend(take(&mut o, 10, 0));
         }
@@ -1089,7 +1152,7 @@ mod tests {
         let mut o = Out::new(Phase::Running, 1000);
         feed_ramp(&mut o, 1, 400);
         take(&mut o, 50, 0);
-        o.alt = Some(Alt { gen: 1, at: o.played, buf: VecDeque::new() });
+        o.alt = Some(Alt { gen: 1, at: o.played, buf: VecDeque::new(), tl_rate: 1000, taken: 0 });
         o.closing = Some(o.fade_len);
         o.alt.as_mut().unwrap().buf.extend(std::iter::repeat_n(5.0, 600));
         let v = take(&mut o, 100, 0);
@@ -1102,7 +1165,7 @@ mod tests {
     fn feed_slots_follow_the_generation() {
         let mut o = Out::new(Phase::Running, 1000);
         assert!(o.slot(0).is_some() && o.slot(1).is_none());
-        o.alt = Some(Alt { gen: 1, at: 0, buf: VecDeque::new() });
+        o.alt = Some(Alt { gen: 1, at: 0, buf: VecDeque::new(), tl_rate: 1000, taken: 0 });
         o.slot(1).unwrap().push_back(1.0);
         assert_eq!((o.buf.len(), o.alt.as_ref().unwrap().buf.len()), (0, 1));
         assert!(o.slot(2).is_none());
@@ -1134,7 +1197,6 @@ mod tests {
             kids: Mutex::new(Vec::new()),
             first_sound: OnceLock::new(),
             dev_rate: rate,
-            tempo: 1.0,
         })
     }
 
@@ -1198,10 +1260,10 @@ mod tests {
     /// Playback sound as in the app (window by window through the feed, without output device)
     fn windowed(p: &Project, from: Time, rate: u32) -> Vec<f32> {
         let shared = test_shared(rate);
-        let first = open_window(p, window_plan(from, p.duration(), rate, 0).unwrap(), rate, &shared).unwrap();
+        let first = open_window(p, window_plan(from, p.duration(), rate, 0).unwrap(), rate, 1.0, &shared).unwrap();
         let sh = shared.clone();
         let pp = p.clone();
-        let t = std::thread::spawn(move || feed(pp, from, rate, sh, first, 0));
+        let t = std::thread::spawn(move || feed(pp, from, rate, 1.0, sh, first, 0));
         let mut all = Vec::new();
         let deadline = std::time::Instant::now() + Duration::from_secs(120);
         loop {
@@ -1435,11 +1497,12 @@ mod tests {
         // the clock counts timeline time: every played frame is worth two at double speed. Measured
         // against the frames the output took, not the system time (a loaded machine feeds the
         // null output late, which failed a release build)
-        assert_eq!(a.tl_rate * 2, a.rate);
+        let tl = a.shared.out.lock().unwrap().clock.tl_rate;
+        assert_eq!(tl * 2, a.rate);
         let played = || a.shared.played.load(Ordering::Relaxed);
         let (p0, pos, p1) = (played(), a.position().as_secs_f64() - 1.0, played());
         let block = a.shared.cb_frames.load(Ordering::Relaxed).max(1) * 2;
-        let secs = |frames: u64| frames as f64 / a.tl_rate as f64;
+        let secs = |frames: u64| frames as f64 / tl as f64;
         assert!(p0 > 0, "sound is running");
         assert!(pos >= secs(p0.saturating_sub(block)) - 0.001 && pos <= secs(p1) + 0.001, "audio clock at double speed: {pos:.3} s for {p0}…{p1} frames");
     }
@@ -1493,7 +1556,7 @@ mod tests {
         }
         assert!(a.remixing());
         assert_eq!(a.shared.out.lock().unwrap().alt.as_ref().unwrap().gen, 1, "only the first one started");
-        assert_eq!(a.queued.as_ref().unwrap().timeline.tracks[0].clips[0].volume_db, -40.0, "newest waits, -9 dB dropped");
+        assert_eq!(a.queued.as_ref().unwrap().0.timeline.tracks[0].clips[0].volume_db, -40.0, "newest waits, -9 dB dropped");
         a.shared.out.lock().unwrap().phase = Phase::Running;
         wait(&mut a, "both rebuilds", &mut |a| !a.remixing() && a.queued.is_none() && a.remix_t0.is_none());
         assert_eq!(a.shared.out.lock().unwrap().gen, 2, "exactly two rebuilds (first and newest)");
@@ -1556,6 +1619,192 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             let (n, d) = a.take_underruns();
             eprintln!("run {i}: old way silence {old:.0} ms · rebuild heard after {new:.0} ms, dropouts {n} ({:.0} ms)", d.as_secs_f64() * 1e3);
+        }
+    }
+
+    /// Speed change during playback: the mix at the new speed takes over where the old one is in
+    /// timeline time (requested at frame 100 = 100 ms, taken over at 160 ms) – nothing skipped or
+    /// repeated, not one silent sample, and the clock goes on from there at the new speed per frame.
+    #[test]
+    fn tempo_change_takes_over_at_the_old_mix_place_and_the_clock_goes_on() {
+        // 1000 frames per timeline second at 1×; 2× = 500, 0.5× = 2000
+        for tl in [500u32, 2000] {
+            let mut o = Out::new(Phase::Running, 1000); // 30 frames crossfade
+            feed_ramp(&mut o, 1, 400); // old mix: value = timeline ms + 1
+            let mut v = take(&mut o, 100, 0);
+            o.alt = Some(Alt { gen: 1, at: 100, buf: VecDeque::new(), tl_rate: tl, taken: 0 });
+            for _ in 0..6 {
+                v.extend(take(&mut o, 10, 0));
+            }
+            assert_eq!(o.gen, 0, "{tl}: the old mix plays on while the new one is prepared");
+            // the new mix from 100 ms on: value = 10000 + timeline ms + 1
+            let alt = o.alt.as_mut().unwrap();
+            for j in 0..400 {
+                alt.buf.extend([10_101.0 + j as f32 * 1000.0 / tl as f32, 0.0]);
+            }
+            let mut clock = vec![(o.played, o.clock.at(o.played))];
+            for _ in 0..100 {
+                v.extend(take(&mut o, 1, 0));
+                clock.push((o.played, o.clock.at(o.played)));
+            }
+            assert_eq!((o.gen, o.clock.frame, o.clock.time, o.clock.tl_rate), (1, 160, Time(160_000), tl), "{tl}: taken over at 160 ms");
+            assert_eq!(v.iter().filter(|s| s.0 == 0.0).count(), 0, "{tl}: silent samples around the change");
+            assert_eq!(v[159].0, 160.0);
+            assert_eq!(v[160].0, 161.0, "{tl}: crossfade starts with the old mix");
+            let new = |ms: f32| 10_001.0 + ms;
+            assert_eq!(v[190].0, new(160.0 + 30.0 * 1000.0 / tl as f32), "{tl}: after the crossfade the new mix at the same timeline time");
+            assert_eq!(v[259].0, new(160.0 + 99.0 * 1000.0 / tl as f32));
+            assert_eq!(clock[0], (160, Time(160_000)), "{tl}: the clock at the takeover frame is where the old mix was");
+            for w in clock.windows(2) {
+                assert_eq!(w[1].1 - w[0].1, Time(1_000_000 / tl as i64), "{tl}: new speed per played frame");
+            }
+        }
+    }
+
+    /// Steady tone with real FFmpeg: 1× → 2× during playback. The output (paced like a device, but it never
+    /// starves: only the takeover itself is looked at) never falls silent for longer than the crossfade, and the clock never
+    /// goes back and advances at the new speed per played frame after the takeover.
+    #[test]
+    fn tempo_change_on_a_steady_tone_leaves_no_silent_gap() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_project(dir.path(), 30.0);
+        let (rate, block) = (48_000u32, 480usize);
+        let sh = test_shared(rate);
+        {
+            let mut o = sh.out.lock().unwrap();
+            o.phase = Phase::Running;
+            o.gain = 1.0;
+        }
+        let first = open_window(&p, window_plan(Time::ZERO, p.duration(), rate, 0).unwrap(), rate, 1.0, &sh).unwrap();
+        let (pp, s2) = (p.clone(), sh.clone());
+        std::thread::spawn(move || feed(pp, Time::ZERO, rate, 1.0, s2, first, 0));
+        let pk = [AtomicU32::new(0), AtomicU32::new(0)];
+        let (mut left, mut clock, mut switched): (Vec<f32>, Vec<(u64, Time)>, Option<(u64, Time)>) = (Vec::new(), Vec::new(), None);
+        let (t0, deadline) = (Instant::now(), Instant::now() + Duration::from_secs(60));
+        while switched.is_none_or(|(f, _)| clock.last().map_or(0, |c| c.0) < f + rate as u64 / 2) {
+            if Instant::now() > deadline {
+                let o = sh.out.lock().unwrap();
+                panic!("timeout: switched {switched:?}, played {}, buf {}, gen {}, alt {:?}, finished {}", o.played, o.buf.len(), o.gen, o.alt.as_ref().map(|a| (a.at, a.taken, a.buf.len())), o.finished);
+            }
+            // at the pace of a device (the new mix must catch up with the output, as in the app)
+            let due = t0 + Duration::from_secs_f64(left.len() as f64 / rate as f64);
+            if Instant::now() < due || sh.out.lock().unwrap().buf.len() < 2 * block {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            render_block(&sh, &pk, rate, block, Instant::now(), 1.0, |l, _| left.push(l));
+            let (played, now, gen, c) = {
+                let o = sh.out.lock().unwrap();
+                (o.played, o.clock.at(o.played), o.gen, o.clock)
+            };
+            clock.push((played, now));
+            if left.len() == rate as usize / 2 {
+                start_alt(&sh, p.clone(), 2.0).unwrap();
+            } else if gen == 1 && switched.is_none() {
+                switched = Some((c.frame, c.time));
+            }
+        }
+        let (at, t) = switched.unwrap();
+        // the takeover lies where the old mix was: less than one frame of the new mix later
+        let old = Time((at as u128 * 1_000_000 / rate as u128) as i64);
+        assert!(t >= old && t - old <= Time(1_000_000 / 24_000 + 1), "takeover at {t:?}, old mix at {old:?}");
+        for w in clock.windows(2) {
+            assert!(w[1].1 >= w[0].1, "clock back: {w:?}");
+            if w[0].0 >= at {
+                let want = (w[1].0 - w[0].0) as i64 * 1_000_000 / 24_000;
+                assert!((w[1].1 - w[0].1 - Time(want)).0.abs() <= 1, "double speed per played frame: {w:?}");
+            }
+        }
+        // longest run of silence (zero crossings of the tone are single samples)
+        let (mut run, mut longest) = (0usize, 0usize);
+        for l in &left[1..] {
+            run = if l.abs() < 1e-3 { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        let xf = (rate as u64 * XFADE_MS / 1000) as usize;
+        eprintln!("longest silent run around the speed change: {longest} frames ({:.2} ms)", longest as f64 * 1000.0 / rate as f64);
+        assert!(longest < xf, "silent run of {longest} frames");
+    }
+
+    /// Quick speed changes in a row (hold Space, release, menu): only the newest is mixed, older ones on
+    /// their way are dropped; a mix change meanwhile waits and is mixed at the newest speed.
+    #[test]
+    fn tempo_changes_newest_wins_and_a_remix_keeps_the_new_speed() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_project(dir.path(), 120.0);
+        let mut a = AudioPlayer::start_null(&p, Time::ZERO).unwrap();
+        a.anchor(Instant::now());
+        let wait = |a: &mut AudioPlayer, what: &str, done: &mut dyn FnMut(&mut AudioPlayer) -> bool| {
+            let t0 = Instant::now();
+            while !done(a) {
+                assert!(t0.elapsed() < Duration::from_secs(60), "timeout: {what}");
+                a.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait(&mut a, "first sound", &mut |a| a.started());
+        // hold the output (no takeover can happen) while the changes arrive
+        a.shared.out.lock().unwrap().phase = Phase::Waiting;
+        for t in [2.0, 0.5, 1.5] {
+            a.retempo(p.clone(), t);
+        }
+        assert_eq!(a.shared.out.lock().unwrap().alt.as_ref().map(|x| (x.gen, x.tl_rate)), Some((3, 32_000)), "only the newest on its way");
+        let mut q = p.clone();
+        q.timeline.tracks[0].clips[0].volume_db = -40.0;
+        a.remix(q);
+        assert_eq!(a.queued.as_ref().map(|q| q.1), Some(1.5), "mix change waits at the newest speed");
+        a.shared.out.lock().unwrap().phase = Phase::Running;
+        wait(&mut a, "both rebuilds", &mut |a| !a.remixing() && a.queued.is_none());
+        let o = a.shared.out.lock().unwrap();
+        assert_eq!((o.gen, o.clock.tl_rate), (4, 32_000), "1.5× plays, mix change at 1.5×");
+    }
+
+    /// Manual measurement without device: silence at a speed change 1× → 2×, old way (stop + new
+    /// player at the new speed; the real device opening comes on top) against the takeover.
+    /// `cargo test --release -p cl-app -- --ignored tempo_gap_measurement --nocapture`
+    #[test]
+    #[ignore]
+    fn tempo_gap_measurement() {
+        if !cl_media::test_tools() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = test_project(dir.path(), 30.0);
+        let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+            let t0 = Instant::now();
+            while !done() {
+                assert!(t0.elapsed() < Duration::from_secs(20), "timeout: {what}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        for i in 0..3 {
+            let a = AudioPlayer::start_null(&p, Time::ZERO).unwrap();
+            a.anchor(Instant::now());
+            until("start", &mut || a.started());
+            std::thread::sleep(Duration::from_millis(300));
+            let at = a.position();
+            drop(a);
+            let b = AudioPlayer::open(Cow::Borrowed(&p), at, true, true, 2.0).unwrap();
+            b.anchor(Instant::now());
+            let old = until("restart", &mut || b.first_sound().is_some());
+            drop(b);
+            let mut a = AudioPlayer::start_null(&p, Time::ZERO).unwrap();
+            a.anchor(Instant::now());
+            until("start", &mut || a.started());
+            std::thread::sleep(Duration::from_millis(300));
+            a.take_underruns();
+            a.retempo(p.clone(), 2.0);
+            let new = until("switch", &mut || !a.remixing());
+            std::thread::sleep(Duration::from_millis(100));
+            let (n, d) = a.take_underruns();
+            eprintln!("run {i}: old way silence {old:.0} ms · new speed heard after {new:.0} ms, dropouts {n} ({:.0} ms)", d.as_secs_f64() * 1e3);
         }
     }
 

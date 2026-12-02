@@ -21,6 +21,32 @@
 
 **Behoben**
 
+## 0.26.0 – 2026-12-02
+
+### English
+
+**New**
+- **Several aspect ratios in one go.** In the export window you can tick more than one aspect ratio, for example the project's 16:9 and 9:16; one click queues one video per shape, named "Name 9x16.mp4" and so on, with parts in a folder per shape.
+- **Three more blend modes.** Overlay, Soft light and Difference join the blend modes of a clip; they look the same in the player and in the export. Projects using them need this version or newer.
+- **Auto color.** The Auto button in Adjust sets white balance, brightness and contrast of the selected clips from their own picture, using only the usual sliders and within moderate limits, so a night scene stays dark and a sunset warm. One undo step takes it back.
+- **Scopes.** A button in the player bar shows a luma histogram and an RGB parade of the picture in a corner of the player; it measures the topmost video or image under the playhead.
+- **Translate captions.** Captions can be translated between German and English on this computer, nothing goes online: "Translate captions …" in the captions list puts the translation on a new, hidden track with the same timing and leaves the original untouched; the track's eye switches the language, one undo step takes it back. The translation model (about 215 MB) is downloaded once under Settings → Models.
+
+**Improved**
+- **Changing the playback speed keeps the sound.** Picking another speed in the player or holding Space for 2× no longer makes the sound drop out for a moment: the sound plays on and blends into the new speed, picture and sound stay together.
+
+### Deutsch
+
+**Neu**
+- **Mehrere Seitenverhältnisse auf einmal.** Im Export-Fenster lassen sich mehrere Seitenverhältnisse ankreuzen, zum Beispiel das 16:9 des Projekts und 9:16; ein Klick reiht pro Format ein Video ein, benannt „Name 9x16.mp4“ usw., Teile landen in einem eigenen Ordner pro Format.
+- **Drei weitere Mischmodi.** Überlagern, Weiches Licht und Differenz ergänzen die Mischmodi eines Clips; im Player sehen sie aus wie im Export. Projekte damit brauchen diese oder eine neuere Version.
+- **Auto-Farbe.** Der Knopf Auto unter Anpassen stellt Weißabgleich, Helligkeit und Kontrast der ausgewählten Clips nach ihrem eigenen Bild ein, nur über die gewohnten Regler und in maßvollen Grenzen, damit eine Nachtszene dunkel und ein Sonnenuntergang warm bleibt. Ein Rückgängig-Schritt nimmt es zurück.
+- **Messanzeigen.** Ein Knopf in der Player-Leiste zeigt ein Helligkeits-Histogramm und eine RGB-Parade des Bildes in einer Ecke des Players; gemessen wird das oberste Video oder Bild unter dem Abspielkopf.
+- **Untertitel übersetzen.** Untertitel lassen sich auf diesem Computer zwischen Deutsch und Englisch übersetzen, nichts geht ins Internet: „Untertitel übersetzen …“ in der Untertitel-Liste legt die Übersetzung mit denselben Zeiten auf eine neue, ausgeblendete Spur und lässt das Original unverändert; das Auge der Spur wechselt die Sprache, ein Rückgängig-Schritt nimmt es zurück. Das Übersetzungsmodell (etwa 215 MB) wird einmal unter Einstellungen → Modelle geladen.
+
+**Verbessert**
+- **Tempowechsel ohne Tonaussetzer.** Eine andere Wiedergabegeschwindigkeit im Player oder Leertaste halten für 2× lässt den Ton nicht mehr kurz verstummen: Der Ton spielt weiter und blendet in das neue Tempo über, Bild und Ton bleiben zusammen.
+
 ## 0.25.1 – 2026-12-01
 
 ### English

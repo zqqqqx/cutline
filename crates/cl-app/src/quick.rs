@@ -60,8 +60,8 @@ pub struct Quick {
 }
 
 /// Last used values from `text` (content of `last-used.json`): quick actions, safe area,
-/// thumbnail, playback volume and preview speed. If something is missing or the file is broken, the default applies to it.
-pub fn last_used(text: &str) -> (Quick, bool, crate::thumb::Opts, crate::audio::Volume, f64) {
+/// thumbnail, playback volume, preview speed and scopes. If something is missing or the file is broken, the default applies to it.
+pub fn last_used(text: &str) -> (Quick, bool, crate::thumb::Opts, crate::audio::Volume, f64, bool) {
     let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
     (
         serde_json::from_value(v["quick"].clone()).unwrap_or_default(),
@@ -72,6 +72,7 @@ pub fn last_used(text: &str) -> (Quick, bool, crate::thumb::Opts, crate::audio::
             .filter(|v| (0.0..=100.0).contains(&v.percent))
             .unwrap_or_default(),
         v["speed"].as_f64().filter(|s| crate::player::SPEEDS.contains(s)).unwrap_or(1.0),
+        v["scopes"].as_bool().unwrap_or(false),
     )
 }
 
@@ -79,13 +80,13 @@ fn last_used_path() -> PathBuf {
     crate::paths::data_dir().join("last-used.json")
 }
 
-pub fn load_last_used() -> (Quick, bool, crate::thumb::Opts, crate::audio::Volume, f64) {
+pub fn load_last_used() -> (Quick, bool, crate::thumb::Opts, crate::audio::Volume, f64, bool) {
     last_used(&std::fs::read_to_string(last_used_path()).unwrap_or_default())
 }
 
 impl App {
     pub fn save_last_used(&self) {
-        let text = serde_json::json!({ "quick": self.quick, "safe_area": self.safe_area, "thumb": self.thumb_opts, "volume": self.volume, "speed": self.core.speed() }).to_string();
+        let text = serde_json::json!({ "quick": self.quick, "safe_area": self.safe_area, "thumb": self.thumb_opts, "volume": self.volume, "speed": self.core.speed(), "scopes": self.scopes.on }).to_string();
         let _ = crate::paths::write_atomic(&last_used_path(), text);
     }
 
@@ -102,7 +103,7 @@ fn last_used_values_survive_a_restart() {
     let th = crate::thumb::Opts { person: true, bg: crate::thumb::Bg::Color, pos: 2, ..Default::default() };
     let vol = crate::audio::Volume { percent: 35.0, muted: true };
     let text = serde_json::json!({ "quick": q, "safe_area": true, "thumb": th, "volume": vol, "speed": 1.5 }).to_string();
-    let (back, safe, th_back, vol_back, speed) = last_used(&text);
+    let (back, safe, th_back, vol_back, speed, _) = last_used(&text);
     assert_eq!(vol_back, vol);
     assert_eq!(speed, 1.5, "the preview speed survives too");
     assert!(safe && back.thresh_db == -40.0 && back.words == "also" && back.whole_track);
@@ -111,7 +112,7 @@ fn last_used_values_survive_a_restart() {
     assert_eq!(back.min_pause, Quick::default().min_pause);
     // broken or empty file: default instead of a crash
     for bad in ["", "{", r#"{"quick": 7, "safe_area": "ja", "volume": "laut", "speed": "fast"}"#, r#"{"volume": {"percent": 500}, "speed": 7.0}"#, r#"{"speed": 0.3}"#] {
-        let (d, safe, _, vol, speed) = last_used(bad);
+        let (d, safe, _, vol, speed, _) = last_used(bad);
         assert!(!safe && d.thresh_db == Quick::default().thresh_db, "{bad}");
         assert_eq!(vol, crate::audio::Volume { percent: 100.0, muted: false }, "{bad}");
         assert_eq!(speed, 1.0, "{bad}");

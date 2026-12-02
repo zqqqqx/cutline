@@ -146,9 +146,10 @@ pub struct ClipFx {
 }
 
 /// Blend mode of a layer. The layer is first faded by its alpha (sprite alpha × opacity) towards the
-/// mode's neutral colour – white for Multiply/Darken, black for the others – and then mixed with
-/// the colours below per RGB channel. Preview (fixed GPU blend states) and export (FFmpeg `blend`)
-/// both compute exactly this, see [`Blend::mix`].
+/// mode's neutral colour – white for Multiply/Darken, mid grey for Overlay/SoftLight, black for the
+/// others – and then mixed with the colours below per RGB channel. Preview and export both compute
+/// exactly this, see [`Blend::mix`]; Overlay, SoftLight and Difference read the colour below per
+/// pixel ([`Blend::reads_backdrop`]), so the preview draws them through an offscreen backdrop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Blend {
@@ -159,10 +160,28 @@ pub enum Blend {
     Add,
     Darken,
     Lighten,
+    Overlay,
+    SoftLight,
+    Difference,
 }
 
 impl Blend {
-    pub const ALL: [Blend; 6] = [Blend::Normal, Blend::Multiply, Blend::Screen, Blend::Add, Blend::Darken, Blend::Lighten];
+    pub const ALL: [Blend; 9] = [
+        Blend::Normal,
+        Blend::Multiply,
+        Blend::Screen,
+        Blend::Add,
+        Blend::Darken,
+        Blend::Lighten,
+        Blend::Overlay,
+        Blend::SoftLight,
+        Blend::Difference,
+    ];
+
+    /// The result depends on the colour below in a way fixed GPU blend states cannot compute.
+    pub fn reads_backdrop(self) -> bool {
+        matches!(self, Blend::Overlay | Blend::SoftLight | Blend::Difference)
+    }
 
     pub fn is_normal(&self) -> bool {
         *self == Blend::Normal
@@ -176,15 +195,18 @@ impl Blend {
             Blend::Add => "Add~blend",
             Blend::Darken => "Darken",
             Blend::Lighten => "Lighten",
+            Blend::Overlay => "Overlay~blend",
+            Blend::SoftLight => "Soft light",
+            Blend::Difference => "Difference",
         }
     }
 
-    /// Neutral colour of the mode (0 or 1): mixing it changes nothing.
+    /// Neutral colour of the mode (0, 0.5 or 1): mixing it changes nothing.
     pub fn neutral(self) -> f32 {
-        if matches!(self, Blend::Multiply | Blend::Darken) {
-            1.0
-        } else {
-            0.0
+        match self {
+            Blend::Multiply | Blend::Darken => 1.0,
+            Blend::Overlay | Blend::SoftLight => 0.5,
+            _ => 0.0,
         }
     }
 
@@ -198,6 +220,16 @@ impl Blend {
             Blend::Add => (d + t).min(1.0),
             Blend::Darken => d.min(t),
             Blend::Lighten => d.max(t),
+            // multiply or screen, chosen by the backdrop
+            Blend::Overlay if d <= 0.5 => 2.0 * d * t,
+            Blend::Overlay => 1.0 - 2.0 * (1.0 - d) * (1.0 - t),
+            // W3C Compositing and Blending Level 1
+            Blend::SoftLight if t <= 0.5 => d - (1.0 - 2.0 * t) * d * (1.0 - d),
+            Blend::SoftLight => {
+                let dd = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { d.sqrt() };
+                d + (2.0 * t - 1.0) * (dd - d)
+            }
+            Blend::Difference => (d - t).abs(),
         }
     }
 }
@@ -1333,6 +1365,42 @@ mod tests {
         assert!((Blend::Multiply.mix(0.5, 0.5, 1.0) - 0.25).abs() < 1e-6);
         assert!((Blend::Screen.mix(0.5, 0.5, 1.0) - 0.75).abs() < 1e-6);
         assert_eq!(Blend::Add.mix(0.7, 0.6, 1.0), 1.0);
+    }
+
+    /// Overlay, Soft light and Difference on known colours (W3C formulas), faded to their neutral colour
+    /// by the alpha; stored by name.
+    #[test]
+    fn backdrop_modes_compute_the_standard_formulas() {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        // Overlay: multiply below mid grey, screen above, switched by the backdrop
+        assert!(near(Blend::Overlay.mix(0.25, 0.8, 1.0), 0.4));
+        assert!(near(Blend::Overlay.mix(0.75, 0.2, 1.0), 0.6));
+        assert!(near(Blend::Overlay.mix(0.25, 0.8, 0.5), 2.0 * 0.25 * 0.65));
+        // Soft light: darkening, lightening over a dark (≤ 0.25) and a bright backdrop
+        assert!(near(Blend::SoftLight.mix(0.6, 0.2, 1.0), 0.6 - 0.6 * 0.6 * 0.4));
+        assert!(near(Blend::SoftLight.mix(0.2, 0.8, 1.0), 0.2 + 0.6 * (((16.0 * 0.2 - 12.0) * 0.2 + 4.0) * 0.2 - 0.2)));
+        assert!(near(Blend::SoftLight.mix(0.64, 1.0, 1.0), 0.8));
+        // Difference
+        assert!(near(Blend::Difference.mix(0.3, 0.8, 1.0), 0.5));
+        assert!(near(Blend::Difference.mix(0.9, 0.8, 0.5), 0.5));
+        assert!(Blend::ALL.iter().filter(|m| m.reads_backdrop()).count() == 3);
+        let s = serde_json::to_string(&ClipFx { blend: Blend::SoftLight, ..Default::default() }).unwrap();
+        assert!(s.contains(r#""blend":"softlight""#), "{s}");
+    }
+
+    /// Format 10 brought the three modes (0.25 cannot read them): a format-9 file with a blend mode
+    /// opens unchanged and is saved as 10.
+    #[test]
+    fn format_9_project_loads_unchanged_and_saves_as_10() {
+        use crate::model::{Project, PROJECT_SCHEMA_VERSION};
+        assert_eq!(PROJECT_SCHEMA_VERSION, 10);
+        let p = one_clip_project(ClipFx { blend: Blend::Screen, ..Default::default() });
+        let s = p.to_json();
+        let v9 = s.replace("\"schema_version\": 10", "\"schema_version\": 9");
+        assert_ne!(v9, s);
+        let back = Project::from_json(&v9).unwrap();
+        assert_eq!(back, p);
+        assert_eq!(back.to_json(), s);
     }
 
     /// `keep_bound` keeps exactly what the three copied keep-lists in presets.rs and

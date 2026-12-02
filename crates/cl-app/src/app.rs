@@ -283,6 +283,8 @@ pub struct App {
     pub aspect_fit: Option<cl_core::ProjectSettings>,
     /// Guides for platform controls in the player
     pub safe_area: bool,
+    /// Luma histogram and RGB parade over the player
+    pub scopes: crate::scopes::Scopes,
     /// Playback volume (slider in the player, monitoring only)
     pub volume: crate::audio::Volume,
     /// Multicam: index of the angle whose sound runs throughout
@@ -565,6 +567,7 @@ impl App {
             thumb_opts: last_used.2,
             aspect_fit: None,
             safe_area: last_used.1,
+            scopes: Default::default(),
             multicam_audio: 0,
             quick: last_used.0,
             characters: crate::story::load(),
@@ -685,6 +688,7 @@ impl App {
             ui_ctx: cc.egui_ctx.clone(),
         };
         app.core.set_speed(last_used.4, 0.0);
+        app.scopes.on = last_used.5;
         app.register_fonts(&cc.egui_ctx);
         crate::brand::publish(&cc.egui_ctx, &app.brand);
         app.prewarm_sounds();
@@ -2672,6 +2676,16 @@ impl App {
                             a.remix(p);
                         }
                     }
+                    // speed change: running sound plays on until the mix at the new speed takes over
+                    Cmd::RetempoAudio { at, anchor } => match &self.audio {
+                        Some(a) if a.started() && !a.finished() => {
+                            let (p, tempo) = (self.audio_project().into_owned(), self.core.rate());
+                            if let Some(a) = &mut self.audio {
+                                a.retempo(p, tempo);
+                            }
+                        }
+                        _ => self.start_audio(at, anchor),
+                    },
                     Cmd::PauseAudio => {
                         if !self.audio.as_ref().is_some_and(|a| a.pause()) {
                             self.core.stop();
@@ -3236,6 +3250,7 @@ impl App {
                 "home" => self.playhead = Time::ZERO,
                 "end" => self.playhead = self.last_frame(),
                 "max" => self.player_max = !self.player_max,
+                "scopes" => self.toggle_scopes(),
                 "playback_mute" => self.set_volume(crate::audio::Volume { muted: !self.volume.muted, ..self.volume }, true),
                 "playback_louder" => self.step_volume(true),
                 "playback_quieter" => self.step_volume(false),

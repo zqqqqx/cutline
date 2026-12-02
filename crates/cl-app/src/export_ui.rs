@@ -149,6 +149,16 @@ fn platform_aspect(pl: &Platform, s: &cl_core::ProjectSettings) -> usize {
     }
 }
 
+/// Format of choice `aspect` (0 project, otherwise entry `aspect - 1` of [`ASPECTS`]) if it is
+/// another than the project's (shorter edge stays), otherwise `None`
+fn canvas_for(p: &Project, aspect: usize) -> Option<(u32, u32)> {
+    let (a, b) = *ASPECTS.get(aspect.checked_sub(1)?)?;
+    let mut ps = p.settings.clone();
+    ps.apply_aspect(cl_core::AspectPreset::Ratio(a, b));
+    let r = |w: u32, h: u32| w as f32 / h.max(1) as f32;
+    ((r(ps.width, ps.height) - r(p.settings.width, p.settings.height)).abs() >= 0.02).then_some((ps.width, ps.height))
+}
+
 pub fn gcd(a: u32, b: u32) -> u32 {
     if b == 0 {
         a.max(1)
@@ -160,6 +170,8 @@ pub fn gcd(a: u32, b: u32) -> u32 {
 /// Maximum number of waiting exports. A snapshot is a full `Project` copy without media, measured
 /// ≈1.1 KB per clip (see `cl_core::Document`): 3000 clips ≈3.3 MB, 20 snapshots ≈66 MB.
 pub const QUEUE_MAX: usize = 20;
+/// Characters of the export name kept before a shape's suffix („ 9x16“) or „ (2)“
+const NAME_BASE: usize = 90;
 
 /// Export job: snapshot of the project at queueing, so that further editing or a
 /// project change no longer alters it.
@@ -179,6 +191,8 @@ struct Queued {
     /// Overwriting a group: remove older parts only right before the first part (a still
     /// running or waiting export of the same group would otherwise write them again)
     clean: bool,
+    /// group of exports in several aspect ratios (0: alone)
+    batch: u64,
 }
 
 /// One part of an export: range, target file and side files (subtitles, chapters) with text
@@ -453,6 +467,11 @@ pub struct ExportDialog {
     range_avail: Option<(Time, Time)>,
     /// „Aspect ratio“: 0 = project, otherwise entry `aspect - 1` of [`ASPECTS`]
     aspect: usize,
+    /// further ticked aspect ratios (sorted, all above `aspect`): one export each in one go.
+    /// Session memory like format and codec, never stored in the project
+    also: Vec<usize>,
+    /// last id of a group of exports in several aspect ratios (cancel stops the whole group)
+    batch: u64,
     /// „Image“ with another aspect ratio: 0 fill, 1 follow person, 2 fit (only in memory)
     fit: usize,
     /// rebuilt snapshot (project state, format, picture, state of the tracks) for preview and export
@@ -630,6 +649,8 @@ impl ExportDialog {
         // a choice made in the dialog applies only to this export
         self.encoder_picked = false;
         self.short_edge = 0;
+        // several ticked aspect ratios stay ticked like format and codec; a single one starts anew
+        let several = (!self.also.is_empty()).then_some(self.aspect);
         (self.aspect, self.framed) = (0, None);
         self.platform = None;
         if let Some(pl) = p.settings.platform.as_deref().and_then(platform) {
@@ -637,6 +658,7 @@ impl ExportDialog {
             self.platform = Some(pl.id);
             self.aspect = platform_aspect(pl, &p.settings);
         }
+        self.aspect = several.unwrap_or(self.aspect);
         self.settings = Some(s);
         if self.custom_kbps == 0 {
             self.custom_kbps = 12000;
@@ -677,7 +699,7 @@ impl ExportDialog {
     fn pick_platform(&mut self, s: &mut ExportSettings, p: &Project, pl: &'static Platform) {
         Self::apply_platform(s, &mut self.short_edge, &mut self.custom_kbps, pl);
         self.platform = Some(pl.id);
-        self.aspect = platform_aspect(pl, &p.settings);
+        (self.aspect, self.also) = (platform_aspect(pl, &p.settings), Vec::new());
         if pl.fits(&p.settings) {
             self.picked_platform = Some(pl.id);
         }
@@ -686,11 +708,67 @@ impl ExportDialog {
     /// Format of the export with an aspect ratio other than the project's (shorter edge stays),
     /// otherwise `None`
     fn canvas(&self, p: &Project) -> Option<(u32, u32)> {
-        let (a, b) = *ASPECTS.get(self.aspect.checked_sub(1)?)?;
-        let mut ps = p.settings.clone();
-        ps.apply_aspect(cl_core::AspectPreset::Ratio(a, b));
-        let r = |w: u32, h: u32| w as f32 / h.max(1) as f32;
-        ((r(ps.width, ps.height) - r(p.settings.width, p.settings.height)).abs() >= 0.02).then_some((ps.width, ps.height))
+        canvas_for(p, self.aspect)
+    }
+
+    /// Ticked aspect ratios, the first one is shown (preview, size line)
+    fn ticked(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.aspect).chain(self.also.iter().copied())
+    }
+
+    /// Tick or untick an aspect ratio; the last ticked one stays
+    fn tick(&mut self, i: usize, on: bool) {
+        let mut all: Vec<usize> = self.ticked().filter(|&a| a != i).collect();
+        if on {
+            all.push(i);
+        }
+        all.sort_unstable();
+        if let Some((&first, rest)) = all.split_first() {
+            (self.aspect, self.also) = (first, rest.to_vec());
+        }
+    }
+
+    /// Exports in one go: aspect ratio and name per file. One shape (also several ticked with the
+    /// same format): the plain name as before; otherwise a suffix per shape („Name 9x16“), the
+    /// project's own shape keeps the plain name. Parts go into each shape's own folder.
+    fn shapes(&self, p: &Project, s: &ExportSettings) -> Vec<(usize, String)> {
+        let mut v: Vec<(usize, Option<(u32, u32)>)> = Vec::new();
+        for a in self.ticked().take(if s.format.audio_only() { 1 } else { usize::MAX }) {
+            let c = canvas_for(p, a);
+            if !v.iter().any(|x| x.1 == c) {
+                v.push((a, c));
+            }
+        }
+        if v.len() < 2 {
+            return vec![(self.aspect, self.name.clone())];
+        }
+        let named = |(a, c): (usize, Option<(u32, u32)>)| match (c, ASPECTS.get(a.wrapping_sub(1))) {
+            // base cut first: file names end at 100 characters (`paths::fit_name`), the suffix must stay
+            (Some(_), Some((x, y))) => (a, format!("{} {x}x{y}", self.name.trim_end().chars().take(NAME_BASE).collect::<String>())),
+            _ => (a, self.name.clone()),
+        };
+        v.into_iter().map(named).collect()
+    }
+
+    /// Export size of an aspect ratio: its format at the chosen resolution (shorter edge)
+    fn frame_size(&self, p: &Project, aspect: usize) -> (u32, u32) {
+        let (pw, ph) = canvas_for(p, aspect).unwrap_or((p.settings.width, p.settings.height));
+        let (pw, ph) = (pw.max(2), ph.max(2));
+        if self.short_edge == 0 {
+            return (pw, ph);
+        }
+        let f = self.short_edge as f64 / pw.min(ph) as f64;
+        (((pw as f64 * f).round() as u32) & !1, ((ph as f64 * f).round() as u32) & !1)
+    }
+
+    /// Rebuilt snapshot in format `c` with the chosen „Image“ and the analysed tracks
+    fn reframed(&self, p: &Project, fonts: &HashMap<String, (PathBuf, u32)>, c: (u32, u32)) -> Project {
+        let m = crate::shorts::text_measure(fonts);
+        let focus: crate::shorts::FocusPaths = match self.fit {
+            1 => crate::shorts::follow_jobs(p).into_iter().filter_map(|(k, _)| Some((k.0, self.focus.get(&k)?.clone()))).collect(),
+            _ => Default::default(),
+        };
+        crate::shorts::reframe(p, c, self.fit != 2, &focus, &m)
     }
 
     /// Snapshot in the chosen aspect ratio (`None`: project format); remembered until the next
@@ -699,12 +777,7 @@ impl ExportDialog {
         let c = self.canvas(p)?;
         let key = (self.rev, c, self.fit, self.focus_gen);
         if self.framed.as_ref().is_none_or(|f| f.0 != key) {
-            let m = crate::shorts::text_measure(fonts);
-            let focus: crate::shorts::FocusPaths = match self.fit {
-                1 => crate::shorts::follow_jobs(p).into_iter().filter_map(|(k, _)| Some((k.0, self.focus.get(&k)?.clone()))).collect(),
-                _ => Default::default(),
-            };
-            self.framed = Some((key, Arc::new(crate::shorts::reframe(p, c, self.fit != 2, &focus, &m))));
+            self.framed = Some((key, Arc::new(self.reframed(p, fonts, c))));
         }
         self.framed.as_ref().map(|f| f.1.clone())
     }
@@ -726,7 +799,8 @@ impl ExportDialog {
             toast = err.map(|e| format!("{}: {e}", crate::tr("Auto reframe")));
         }
         // look for missing tracks only after a change (project, format, choice, result)
-        let Some(c) = self.canvas(p).filter(|_| self.fit == 1) else { return toast };
+        // tracks serve every ticked shape: one analysis for all of them
+        let Some(c) = self.ticked().find_map(|a| canvas_for(p, a)).filter(|_| self.fit == 1) else { return toast };
         if self.framed.as_ref().is_some_and(|f| f.0 == (self.rev, c, self.fit, self.focus_gen)) {
             return toast;
         }
@@ -744,16 +818,17 @@ impl ExportDialog {
 
     /// Project, target file and export settings as at the last finished export: „Go to file“ and
     /// „Export again“ (overwrites without asking) instead of „Export“
-    fn unchanged_since_export(&self, s: &ExportSettings) -> bool {
+    fn unchanged_since_export(&self, p: &Project, s: &ExportSettings) -> bool {
         self.split(s).is_none()
+            && self.shapes(p, s).len() == 1
             && self
                 .exported
                 .as_ref()
-                .is_some_and(|(r, f, used)| *r == self.rev && f.is_file() && *f == self.output_path(s.format) && used == s)
+                .is_some_and(|(r, f, used)| *r == self.rev && f.is_file() && *f == self.output_path(&self.name, s.format) && used == s)
     }
 
-    fn output_path(&self, f: Format) -> PathBuf {
-        self.folder.join(format!("{}.{}", file_safe(&self.name), f.extension()))
+    fn output_path(&self, name: &str, f: Format) -> PathBuf {
+        self.folder.join(format!("{}.{}", file_safe(name), f.extension()))
     }
 
     /// Chosen split (only with picture)
@@ -767,13 +842,18 @@ impl ExportDialog {
 
     /// Target: file or folder with the export name for the parts; plus the parts (range, file)
     fn targets(&self, p: &Project, s: &ExportSettings) -> (PathBuf, Vec<(Option<(Time, Time)>, PathBuf)>) {
+        self.targets_for(p, s, &self.name)
+    }
+
+    /// [`Self::targets`] under the name `name` (one shape of several)
+    fn targets_for(&self, p: &Project, s: &ExportSettings, name: &str) -> (PathBuf, Vec<(Option<(Time, Time)>, PathBuf)>) {
         let Some(how) = self.split(s) else {
-            let out = self.output_path(s.format);
+            let out = self.output_path(name, s.format);
             return (out.clone(), vec![(s.range, out)]);
         };
         // empty name, "." or ".." (Windows strips trailing dots): otherwise the parts folder would be
         // the chosen folder itself or its parent
-        let name = Some(file_safe(&self.name)).filter(|n| !n.trim_end_matches(['.', ' ']).is_empty()).unwrap_or_else(|| "Export".into());
+        let name = Some(file_safe(name)).filter(|n| !n.trim_end_matches(['.', ' ']).is_empty()).unwrap_or_else(|| "Export".into());
         let dir = self.folder.join(&name);
         let range = s.range.unwrap_or((Time::ZERO, p.duration()));
         let parts = split_parts(how, range, p.settings.fps, &p.timeline.markers, &name, &crate::tr("Part"), s.format.extension());
@@ -880,9 +960,12 @@ impl ExportDialog {
         self.queue.iter().map(|q| (q.out.as_path(), &q.settings, if q.group() { q.parts.len() } else { 0 }))
     }
 
-    pub fn cancel_current(&self) {
+    /// Cancel the running export; of a group in several aspect ratios its waiting exports too
+    pub fn cancel_current(&mut self) {
         if let Some(r) = &self.running {
             r.cancel.store(true, Ordering::Relaxed);
+            let b = r.src.batch;
+            self.queue.retain(|q| b == 0 || q.batch != b);
         }
     }
 
@@ -1070,9 +1153,14 @@ impl ExportDialog {
                         ui.label(RichText::new(crate::tr(info)).small().color(theme::TEXT_DIM()));
                         if !audio_only {
                             let (est, exact) = estimate_mb(&s, p.duration());
+                            // several shapes: values of the first one, times the number of files
+                            let k = self.shapes(p, &s).len();
+                            let n = n * k;
                             let txt = match s.target_mb.filter(|_| s.target_possible()) {
                                 Some(m) if n > 1 => format!("{} {n} × {m} MB", icon::HARD_DRIVES),
                                 Some(m) => format!("{} {m} MB", icon::HARD_DRIVES),
+                                None if k > 1 && exact => format!("{} {k} × {est:.0} MB", icon::HARD_DRIVES),
+                                None if k > 1 => format!("{} {k} × approx. {est:.0} MB", icon::HARD_DRIVES),
                                 None if exact => format!("{} {est:.0} MB", icon::HARD_DRIVES),
                                 None => format!("{} approx. {est:.0} MB", icon::HARD_DRIVES),
                             };
@@ -1143,14 +1231,25 @@ impl ExportDialog {
                                 // other aspect ratio: the snapshot is rebuilt, the project stays
                                 theme::row(ui, "Aspect ratio", |ui| {
                                     let label = |i: usize| ASPECTS.get(i.wrapping_sub(1)).map_or_else(|| crate::tr("Project"), |(a, b)| format!("{a}:{b}"));
-                                    egui::ComboBox::from_id_salt("exp-aspect").selected_text(label(self.aspect)).width(200.0).show_ui(ui, |ui| {
-                                        for i in 0..=ASPECTS.len() {
-                                            ui.selectable_value(&mut self.aspect, i, label(i));
-                                        }
-                                    });
+                                    // several ticked: one export per shape in one go
+                                    let sel = self.ticked().map(label).collect::<Vec<_>>().join(", ");
+                                    egui::ComboBox::from_id_salt("exp-aspect")
+                                        .selected_text(sel)
+                                        .width(200.0)
+                                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                        .show_ui(ui, |ui| {
+                                            // the popup keeps the size of its first (measuring) frame: reserve all rows
+                                            ui.set_min_height((ASPECTS.len() + 1) as f32 * 24.0);
+                                            for i in 0..=ASPECTS.len() {
+                                                let mut on = self.ticked().any(|a| a == i);
+                                                if crate::widgets::check(ui, &mut on, label(i)).changed() {
+                                                    self.tick(i, on);
+                                                }
+                                            }
+                                        });
                                 });
                                 let canvas = self.canvas(p);
-                                if canvas.is_some() {
+                                if self.ticked().any(|a| canvas_for(p, a).is_some()) {
                                     theme::row(ui, "Image", |ui| {
                                         ui.allocate_ui(vec2(300.0, 24.0), |ui| crate::widgets::segmented(ui, &["Fill", "Auto reframe", "Fit~verb"], &mut self.fit));
                                     });
@@ -1174,16 +1273,7 @@ impl ExportDialog {
                                         }
                                     });
                                 });
-                                let (pw, ph) = canvas.unwrap_or((p.settings.width, p.settings.height));
-                                let (pw, ph) = (pw.max(2), ph.max(2));
-                                if self.short_edge == 0 {
-                                    s.width = pw;
-                                    s.height = ph;
-                                } else {
-                                    let f = self.short_edge as f64 / pw.min(ph) as f64;
-                                    s.width = ((pw as f64 * f).round() as u32) & !1;
-                                    s.height = ((ph as f64 * f).round() as u32) & !1;
-                                }
+                                (s.width, s.height) = self.frame_size(p, self.aspect);
                                 self.size_rows(ui, p, &mut s);
                                 if s.format != Format::Gif {
                                     theme::row(ui, "Codec", |ui| {
@@ -1348,8 +1438,8 @@ impl ExportDialog {
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // „Person folgen“ still computing: export only afterwards
-                        let full = self.queue.len() >= QUEUE_MAX || self.focus_job.is_some();
-                        if self.running.is_none() && self.unchanged_since_export(&s) {
+                        let full = self.queue.len() + self.shapes(p, &s).len() > QUEUE_MAX || self.focus_job.is_some();
+                        if self.running.is_none() && self.unchanged_since_export(p, &s) {
                             // unchanged since the last export: straight to the finished file
                             if ui.add(theme::primary(format!("{}  Go to file", icon::FOLDER_OPEN))).clicked() || std::mem::take(&mut main) {
                                 if let Some((_, f, _)) = &self.exported {
@@ -1376,7 +1466,7 @@ impl ExportDialog {
                                 self.cancel_current();
                             }
                         } else {
-                            let close_label = if self.done.is_some() || self.unchanged_since_export(&s) { "Close" } else { "Cancel" };
+                            let close_label = if self.done.is_some() || self.unchanged_since_export(p, &s) { "Close" } else { "Cancel" };
                             if ui.add(theme::secondary(close_label)).clicked() {
                                 open = false;
                             }
@@ -1388,11 +1478,12 @@ impl ExportDialog {
         if !open {
             self.open = false;
         }
-        let (out, parts) = self.targets(p, &s);
+        // one target (file or parts folder) per ticked shape
+        let targets: Vec<_> = self.shapes(p, &s).iter().map(|(_, name)| self.targets_for(p, &s, name)).collect();
         let mut clean = false;
         start &= self.focus_job.is_none();
-        // with parts: one question for the whole group
-        if start && !overwrite && self.taken(&out, &parts) {
+        // with parts or several shapes: one question for the whole group
+        if start && !overwrite && targets.iter().any(|(o, f)| self.taken(o, f)) {
             self.confirm_overwrite = true;
             self.confirm_fresh = true;
             start = false;
@@ -1400,23 +1491,27 @@ impl ExportDialog {
         if self.confirm_overwrite {
             // 0 = overwrite, 1 = other name, 2 = cancel
             let mut choice = None;
-            let file = out.clone();
             let split = self.split(&s).is_some();
             let (exists, old) = *self.overwrite_facts.get_or_insert_with(|| {
-                let exists = parts.iter().any(|f| f.1.exists());
+                let exists = targets.iter().any(|(_, parts)| parts.iter().any(|f| f.1.exists()));
                 // parts of an earlier run that no longer exist this time (e.g. "Part 06" of 6, now 4)
-                let keep: Vec<PathBuf> = parts.iter().map(|f| f.1.clone()).collect();
-                let stale = if split {
-                    let recorded: Vec<PathBuf> = crate::exports::for_project(&p.name, self.project_path.as_deref()).into_iter().map(|e| e.path).collect();
-                    stale_parts(&out, s.format.extension(), &keep, &recorded)
-                } else {
-                    Vec::new()
+                let recorded: Vec<PathBuf> = match split {
+                    true => crate::exports::for_project(&p.name, self.project_path.as_deref()).into_iter().map(|e| e.path).collect(),
+                    false => Vec::new(),
                 };
-                (exists, stale.iter().filter(|f| f.extension().is_some_and(|e| e == s.format.extension())).count())
+                let old = targets
+                    .iter()
+                    .filter(|_| split)
+                    .map(|(out, parts)| {
+                        let keep: Vec<PathBuf> = parts.iter().map(|f| f.1.clone()).collect();
+                        stale_parts(out, s.format.extension(), &keep, &recorded).iter().filter(|f| f.extension().is_some_and(|e| e == s.format.extension())).count()
+                    })
+                    .sum();
+                (exists, old)
             });
             let m = crate::dialog::modal(ctx, "export-overwrite").show(ctx, |ui| {
                 ui.set_width(380.0);
-                let t = match (exists, parts.len() > 1) {
+                let t = match (exists, targets.iter().map(|t| t.1.len()).sum::<usize>() > 1) {
                     (false, _) => "Name already in the queue",
                     (true, false) => "File already exists",
                     (true, true) => "Files already exist",
@@ -1424,7 +1519,9 @@ impl ExportDialog {
                 if crate::dialog::title(ui, t) {
                     choice = Some(2);
                 }
-                ui.label(RichText::new(crate::paths::shown(&file)).small().color(theme::TEXT_DIM()));
+                for (file, _) in &targets {
+                    ui.label(RichText::new(crate::paths::shown(file)).small().color(theme::TEXT_DIM()));
+                }
                 if old > 0 {
                     ui.label(RichText::new(crate::tr(format!("{old} older parts will be removed when overwriting"))).small().color(theme::TEXT_DIM()));
                 }
@@ -1457,11 +1554,16 @@ impl ExportDialog {
                     start = true;
                 }
                 Some(1) => {
-                    let base = self.name.trim().to_string();
+                    // cut so that „(n)“ and a shape's suffix still fit: every n gives another file
+                    let base: String = self.name.trim().chars().take(NAME_BASE - 10).collect();
+                    let base = base.trim_end();
                     for n in 2.. {
                         self.name = format!("{base} ({n})");
-                        let (o, f) = self.targets(p, &s);
-                        if !self.taken(&o, &f) {
+                        let free = self.shapes(p, &s).iter().all(|(_, name)| {
+                            let (o, f) = self.targets_for(p, &s, name);
+                            !self.taken(&o, &f)
+                        });
+                        if free {
                             break;
                         }
                     }
@@ -1474,7 +1576,8 @@ impl ExportDialog {
                 self.overwrite_facts = None;
             }
         }
-        if start && self.queue.len() < QUEUE_MAX {
+        let shapes = self.shapes(p, &s);
+        if start && self.queue.len() + shapes.len() <= QUEUE_MAX {
             self.error = None;
             self.done = None;
             // encoder list still being probed and none picked: wait for it (1–2 s, only right after
@@ -1484,23 +1587,41 @@ impl ExportDialog {
                 s.encoder = cl_export::export_default(&found, &crate::proxy::encoder_pref());
                 *self.encoders.lock().unwrap() = Some(found);
             }
-            // anew after „Different name“
-            let (out, parts) = self.targets(p, &s);
-            let parts = parts
-                .into_iter()
-                .map(|(range, f)| Part { sidecars: sidecars(p, &ExportSettings { range, ..s.clone() }, self.also_srt, &f), range, out: f })
-                .collect();
-            let project = self.framed(p, fonts).unwrap_or_else(|| Arc::new(p.clone()));
-            self.queue.push_back(Queued {
-                project,
-                project_path: self.project_path.clone(),
-                settings: s.clone(),
-                parts,
-                out,
-                fonts: fonts.clone(),
-                rev: self.rev,
-                clean,
-            });
+            let batch = match shapes.len() {
+                1 => 0,
+                _ => {
+                    self.batch += 1;
+                    self.batch
+                }
+            };
+            for (i, (aspect, name)) in shapes.into_iter().enumerate() {
+                // first shape: settings and snapshot as shown; the others each from their own snapshot
+                let mut s = s.clone();
+                let project = match canvas_for(p, aspect).filter(|_| i > 0) {
+                    Some(c) => Arc::new(self.reframed(p, fonts, c)),
+                    None => self.framed(p, fonts).filter(|_| i == 0).unwrap_or_else(|| Arc::new(p.clone())),
+                };
+                if i > 0 {
+                    (s.width, s.height) = self.frame_size(p, aspect);
+                }
+                // anew after „Different name“
+                let (out, parts) = self.targets_for(p, &s, &name);
+                let parts = parts
+                    .into_iter()
+                    .map(|(range, f)| Part { sidecars: sidecars(p, &ExportSettings { range, ..s.clone() }, self.also_srt, &f), range, out: f })
+                    .collect();
+                self.queue.push_back(Queued {
+                    project,
+                    project_path: self.project_path.clone(),
+                    settings: s,
+                    parts,
+                    out,
+                    fonts: fonts.clone(),
+                    rev: self.rev,
+                    clean,
+                    batch,
+                });
+            }
             self.start_next(ctx);
         }
         toast
@@ -2047,16 +2168,20 @@ fn reexport_only_with_unchanged_settings() {
     let (dir, p) = (tempfile::tempdir().unwrap(), Project::new("t"));
     let mut d = ExportDialog { folder: dir.path().to_path_buf(), name: "t".into(), ..Default::default() };
     let s = ExportSettings::from_project(&p);
-    let out = d.output_path(s.format);
+    let out = d.output_path("t", s.format);
     std::fs::write(&out, b"x").unwrap();
     d.exported = Some((0, out, s.clone()));
-    assert!(d.unchanged_since_export(&s));
+    assert!(d.unchanged_since_export(&p, &s));
+    // a second aspect ratio ticked: „Export“ (writes the other file too)
+    d.also = vec![2];
+    assert!(!d.unchanged_since_export(&p, &s));
+    d.also.clear();
     // other quality: „Export“ again (asks if the file exists)
     let mut q = s.clone();
     q.quality = Quality::Bitrate(1234);
-    assert!(!d.unchanged_since_export(&q));
+    assert!(!d.unchanged_since_export(&p, &q));
     d.rev = 1;
-    assert!(!d.unchanged_since_export(&s));
+    assert!(!d.unchanged_since_export(&p, &s));
 }
 
 #[test]
@@ -2101,6 +2226,7 @@ fn queued(p: &Project, out: &Path) -> Queued {
         fonts: HashMap::new(),
         rev: 0,
         clean: false,
+        batch: 0,
     }
 }
 
@@ -3263,4 +3389,308 @@ fn cover_preview_shows_the_followed_crop_at_its_frame() {
     p.timeline.tracks[0].clips[0].source_in = Time::from_secs_f64(1.0);
     d.rev = 1;
     assert!(d.framed(&p, &HashMap::new()).unwrap().find_clip(id).unwrap().1.keyframes.0.is_empty());
+}
+
+/// Dialog for `p` to `dir` with the aspect ratios `ticked`; an export runs (never finishes), so
+/// everything waits in the queue
+#[cfg(test)]
+fn shapes_dialog(p: &Project, dir: &Path, ticked: &[usize]) -> ExportDialog {
+    let mut d = ExportDialog::default();
+    *d.encoders.lock().unwrap() = Some(vec![Encoder::Software]);
+    d.open_for(p, Some(&dir.join("p.cutline")), 0, None);
+    d.folder = dir.to_path_buf();
+    for &a in ticked {
+        d.tick(a, true);
+    }
+    if !ticked.contains(&0) {
+        d.tick(0, false);
+    }
+    d.running = Some(running(None));
+    d
+}
+
+/// Text project 1920×1080, 4 s
+#[cfg(test)]
+fn wide_project() -> Project {
+    let mut p = text_project("Film", "one", 4.0);
+    (p.settings.width, p.settings.height) = (1920, 1080);
+    p
+}
+
+/// Several aspect ratios: one export each, own size, own snapshot, a suffix per shape; the project's
+/// shape keeps the plain name; cancelling the running one removes the group's waiting ones
+#[test]
+fn several_shapes_queue_one_export_each() {
+    let (ctx, dir, p) = (egui::Context::default(), tempfile::tempdir().unwrap(), wide_project());
+    let mut d = shapes_dialog(&p, dir.path(), &[0, 2, 3]);
+    d.short_edge = 720;
+    frame(&mut d, &ctx, &p, false);
+    // first ticked shape shown: project format
+    let s = d.settings.clone().unwrap();
+    assert_eq!((s.width, s.height), (1280, 720));
+    frame(&mut d, &ctx, &p, true);
+    let got: Vec<_> = d
+        .queue
+        .iter()
+        .map(|q| (q.out.file_name().unwrap().to_string_lossy().to_string(), (q.settings.width, q.settings.height), (q.project.settings.width, q.project.settings.height)))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("Film.mp4".to_string(), (1280, 720), (1920, 1080)),
+            ("Film 9x16.mp4".to_string(), (720, 1280), (1080, 1920)),
+            ("Film 1x1.mp4".to_string(), (720, 720), (1080, 1080)),
+        ]
+    );
+    // same codec and quality, one group
+    assert!(d.queue.iter().all(|q| q.settings.codec == s.codec && q.settings.quality == s.quality && q.settings.loudness == s.loudness));
+    let b = d.queue[0].batch;
+    assert!(b != 0 && d.queue.iter().all(|q| q.batch == b));
+    // an export of a single shape is not part of the group
+    d.queue.push_back(queued(&p, &dir.path().join("other.mp4")));
+    // the first shape runs, cancel: the group's waiting ones go, the other stays
+    let first = d.queue.pop_front().unwrap();
+    d.running = Some(Running { src: first, ..running(None) });
+    d.cancel_current();
+    assert!(d.running.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+    assert_eq!(d.queue.iter().map(|q| q.out.clone()).collect::<Vec<_>>(), [dir.path().join("other.mp4")]);
+}
+
+/// One ticked shape: exactly as before (plain name, one entry outside any group); two ticked that
+/// give the project's format count once
+#[test]
+fn one_shape_exports_as_before() {
+    let (ctx, dir, p) = (egui::Context::default(), tempfile::tempdir().unwrap(), wide_project());
+    for ticked in [&[2][..], &[0, 1]] {
+        let mut d = shapes_dialog(&p, dir.path(), ticked);
+        frame(&mut d, &ctx, &p, true);
+        assert_eq!(d.queue.len(), 1, "{ticked:?}");
+        let q = &d.queue[0];
+        assert_eq!((q.out.clone(), q.batch, q.parts.len()), (dir.path().join("Film.mp4"), 0, 1), "{ticked:?}");
+        assert_eq!((q.parts[0].out.clone(), q.parts[0].range), (dir.path().join("Film.mp4"), None));
+        let want = if ticked == [2] { (1080, 1920) } else { (1920, 1080) };
+        assert_eq!(((q.settings.width, q.settings.height), (q.project.settings.width, q.project.settings.height)), (want, want));
+    }
+}
+
+/// All text drawn in one frame
+#[cfg(test)]
+fn drawn_text(shapes: &[egui::epaint::ClippedShape]) -> String {
+    fn walk(s: &egui::Shape, out: &mut String) {
+        match s {
+            egui::Shape::Text(t) => {
+                out.push_str(t.galley.text());
+                out.push('\n');
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+            _ => {}
+        }
+    }
+    let mut out = String::new();
+    shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+    out
+}
+
+/// The overwrite question lists every target, also when only a later shape's file exists;
+/// „Different name“ (Enter) finds a name free for all of them
+#[test]
+fn overwrite_question_lists_every_shape() {
+    let (ctx, dir, p) = (egui::Context::default(), tempfile::tempdir().unwrap(), wide_project());
+    std::fs::write(dir.path().join("Film 9x16.mp4"), b"x").unwrap();
+    let mut d = shapes_dialog(&p, dir.path(), &[0, 2, 4]);
+    frame(&mut d, &ctx, &p, true);
+    assert!(d.confirm_overwrite && d.queue.is_empty());
+    let out = ctx.run(egui::RawInput::default(), |ctx| drop(d.show(ctx, &p, &HashMap::new(), None, 0)));
+    let t = drawn_text(&out.shapes);
+    for f in ["Film.mp4", "Film 9x16.mp4", "Film 4x5.mp4", "Files already exist"] {
+        assert!(t.contains(f), "{f} missing in {t}");
+    }
+    frame(&mut d, &ctx, &p, true);
+    assert!(!d.confirm_overwrite);
+    let names: Vec<_> = d.queue.iter().map(|q| q.out.file_name().unwrap().to_string_lossy().to_string()).collect();
+    assert_eq!(names, ["Film (2).mp4", "Film (2) 9x16.mp4", "Film (2) 4x5.mp4"]);
+    assert_eq!(std::fs::read(dir.path().join("Film 9x16.mp4")).unwrap(), b"x");
+}
+
+/// A name longer than a file name may be: each shape still gets its own file, and „Different name“
+/// finds a free one (it used to cut the suffix away and loop forever)
+#[test]
+fn long_names_keep_one_file_per_shape() {
+    let (ctx, dir, mut p) = (egui::Context::default(), tempfile::tempdir().unwrap(), wide_project());
+    p.name = "Long ".repeat(24);
+    let mut d = shapes_dialog(&p, dir.path(), &[0, 2, 3]);
+    let outs = |d: &ExportDialog| d.queue.iter().map(|q| q.out.clone()).collect::<Vec<_>>();
+    frame(&mut d, &ctx, &p, true);
+    let first = outs(&d);
+    assert_eq!(first.len(), 3);
+    assert!(first[0] != first[1] && first[1] != first[2] && first[0] != first[2], "{first:?}");
+    assert!(first[1].to_string_lossy().ends_with(" 9x16.mp4") && first[2].to_string_lossy().ends_with(" 1x1.mp4"));
+    // all three exist now: „Different name“ (Enter) ends with three new, distinct files
+    for f in &first {
+        std::fs::write(f, b"x").unwrap();
+    }
+    let mut d = shapes_dialog(&p, dir.path(), &[0, 2, 3]);
+    frame(&mut d, &ctx, &p, true);
+    assert!(d.confirm_overwrite && d.queue.is_empty());
+    frame(&mut d, &ctx, &p, true);
+    let again = outs(&d);
+    assert_eq!(again.len(), 3);
+    assert!(again.iter().all(|o| !o.exists() && !first.contains(o)), "{again:?}");
+    assert!(again[0] != again[1] && again[1] != again[2] && again[0] != again[2], "{again:?}");
+}
+
+/// Parts × shapes: each shape its own parts folder, its name in folder and files; target size per file
+#[test]
+fn parts_of_several_shapes_go_into_one_folder_each() {
+    let (ctx, dir, p) = (egui::Context::default(), tempfile::tempdir().unwrap(), wide_project());
+    let mut d = shapes_dialog(&p, dir.path(), &[0, 2]);
+    (d.split_on, d.split_by, d.split_count) = (true, 0, 2);
+    d.settings.as_mut().unwrap().target_mb = Some(10);
+    frame(&mut d, &ctx, &p, true);
+    let got: Vec<_> = d.queue.iter().map(|q| (q.out.clone(), q.parts.iter().map(|x| x.out.clone()).collect::<Vec<_>>(), q.settings.target_mb)).collect();
+    let (a, b) = (dir.path().join("Film"), dir.path().join("Film 9x16"));
+    assert_eq!(
+        got,
+        [
+            (a.clone(), vec![a.join("Film – Part 01.mp4"), a.join("Film – Part 02.mp4")], Some(10)),
+            (b.clone(), vec![b.join("Film 9x16 – Part 01.mp4"), b.join("Film 9x16 – Part 02.mp4")], Some(10)),
+        ]
+    );
+}
+
+/// Several ticked shapes stay ticked when the dialog opens again (session memory); a platform preset
+/// sets one shape; a single shape starts anew as before; the last ticked one cannot be unticked
+#[test]
+fn ticked_shapes_are_remembered_and_a_preset_sets_one() {
+    let (dir, p) = (tempfile::tempdir().unwrap(), wide_project());
+    let mut d = shapes_dialog(&p, dir.path(), &[0, 2]);
+    d.open_for(&p, None, 1, None);
+    assert_eq!(d.ticked().collect::<Vec<_>>(), [0, 2]);
+    let mut s = d.settings.clone().unwrap();
+    d.pick_platform(&mut s, &p, platform("shorts").unwrap());
+    assert_eq!(d.ticked().collect::<Vec<_>>(), [2]);
+    d.tick(2, false);
+    assert_eq!(d.ticked().collect::<Vec<_>>(), [2]);
+    d.open_for(&p, None, 2, None);
+    assert_eq!(d.ticked().collect::<Vec<_>>(), [0]);
+}
+
+/// Real export of In/Out in two shapes with „Auto reframe“: the analysis runs once for both, two
+/// files in their own pixel size, the moving circle centred in the portrait one
+#[test]
+fn several_shapes_export_with_range_and_auto_reframe() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    use cl_core::{Clip, ClipContent, MediaKind, Track, TrackKind};
+    let home = TestHome::new();
+    let dir = &home.dir;
+    let ctx = egui::Context::default();
+    let m = walker_video(dir.path());
+    let mut p = Project::new("Run");
+    (p.settings.width, p.settings.height) = (320, 180);
+    let mut t = Track::new(TrackKind::Video);
+    t.main = true;
+    t.clips.push(Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Video }, Time::ZERO, Time::from_secs_f64(2.0)));
+    p.media.push(m);
+    p.timeline.tracks.push(t);
+    let mut d = ExportDialog::default();
+    *d.encoders.lock().unwrap() = Some(vec![Encoder::Software]);
+    d.open_for(&p, Some(&dir.path().join("p.cutline")), 0, Some((Time::ZERO, Time::from_secs_f64(1.0))));
+    d.folder = dir.path().to_path_buf();
+    d.tick(2, true);
+    d.fit = 1;
+    // Enter while the analysis runs: nothing starts
+    frame(&mut d, &ctx, &p, true);
+    assert!(d.focus_job.is_some() && d.running.is_none() && d.queue.is_empty());
+    wait_until("analysis", 60, || d.focus_job.is_none() || {
+        frame(&mut d, &ctx, &p, false);
+        false
+    });
+    frame(&mut d, &ctx, &p, false);
+    assert!(d.focus_job.is_none(), "one analysis for both shapes");
+    frame(&mut d, &ctx, &p, true);
+    drain(&mut d, &ctx, &p);
+    assert_eq!(d.error, None);
+    for (n, size) in [("Run.mp4", (320, 180)), ("Run 9x16.mp4", (180, 320))] {
+        let info = cl_media::probe(&dir.path().join(n)).unwrap();
+        assert_eq!((info.width, info.height), size, "{n}");
+        assert!((info.duration.as_secs_f64() - 1.0).abs() < 0.2, "{n}: {:?}", info.duration);
+    }
+    let x = red_center_x(&grab(&dir.path().join("Run 9x16.mp4"), 18));
+    assert!((x - 90.0).abs() < 30.0, "circle at x={x}");
+    assert_eq!(crate::exports::for_project("Run", Some(&dir.path().join("p.cutline"))).len(), 2);
+}
+
+/// Cancelling a running group of shapes: no file of any shape stays, nothing waits
+#[test]
+fn cancel_stops_every_shape_without_half_files() {
+    if !cl_media::test_tools() {
+        return;
+    }
+    let home = TestHome::new();
+    let dir = &home.dir;
+    let ctx = egui::Context::default();
+    let p = text_project("Film", "one", 3600.0);
+    let mut d = shapes_dialog(&p, dir.path(), &[0, 2, 3]);
+    d.running = None;
+    frame(&mut d, &ctx, &p, true);
+    assert_eq!(d.queue.len(), 2, "first shape runs, the others wait");
+    let job = d.running.as_ref().expect("export started").job.clone();
+    wait_until("encoding", 60, || job.lock().unwrap().is_some());
+    d.cancel_current();
+    assert!(d.queue.is_empty());
+    drain(&mut d, &ctx, &p);
+    assert!(d.error.is_none(), "{:?}", d.error);
+    let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.starts_with("Film")).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The aspect ratio list shows every shape without scrolling, also at the smallest window height
+#[test]
+fn aspect_list_shows_every_shape_without_scrolling() {
+    for (w, h) in [(1450.0, 900.0), (900.0, 560.0)] {
+        let p = wide_project();
+        let mut d = ExportDialog::default();
+        *d.encoders.lock().unwrap() = Some(vec![Encoder::Software]);
+        d.open_for(&p, None, 0, None);
+        let ctx = egui::Context::default();
+        ctx.style_mut(|s| s.animation_time = 0.0);
+        let screen = Some(Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(w, h)));
+        let run = |d: &mut ExportDialog, events: Vec<egui::Event>| {
+            ctx.run(egui::RawInput { screen_rect: screen, events, ..Default::default() }, |ctx| drop(d.show(ctx, &p, &HashMap::new(), None, 0)))
+        };
+        let find = |out: &egui::FullOutput, txt: &str| {
+            let mut hits = Vec::new();
+            fn walk(s: &egui::Shape, clip: Rect, txt: &str, hits: &mut Vec<(Rect, Rect)>) {
+                match s {
+                    egui::Shape::Text(t) if t.galley.text() == txt => hits.push((t.galley.rect.translate(t.pos.to_vec2()), clip)),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, txt, hits)),
+                    _ => {}
+                }
+            }
+            out.shapes.iter().for_each(|c| walk(&c.shape, c.clip_rect, txt, &mut hits));
+            hits
+        };
+        let mut out = run(&mut d, Vec::new());
+        for _ in 0..3 {
+            out = run(&mut d, Vec::new());
+        }
+        // the combo shows „Project“ right of the row label
+        let label = find(&out, "Aspect ratio")[0].0;
+        let at = egui::pos2(label.left() + 200.0, label.center().y);
+        let click = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        run(&mut d, vec![egui::Event::PointerMoved(at)]);
+        run(&mut d, vec![click(true)]);
+        run(&mut d, vec![click(false)]);
+        for _ in 0..3 {
+            out = run(&mut d, Vec::new());
+        }
+        for s in ["16:9", "9:16", "1:1", "4:5"] {
+            let hit = find(&out, s);
+            assert_eq!(hit.len(), 1, "{s} at {w}×{h}");
+            let (r, clip) = hit[0];
+            assert!(clip.contains_rect(r) && r.bottom() <= h, "{s} cut off at {w}×{h}: {r:?} in {clip:?}");
+        }
+    }
 }

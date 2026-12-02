@@ -83,6 +83,10 @@ pub enum Cmd {
     /// Audible change while the sound runs: mix anew, the running sound keeps playing until the new
     /// one takes over at the place it has reached (no gap, the audio clock goes on)
     RemixAudio,
+    /// Preview speed changed during playback (the driver reads the new speed from the core): running
+    /// sound plays on at its speed until the mix at the new one takes over at the place reached (no gap,
+    /// the audio clock goes on); without running sound like [`Cmd::StartAudio`]
+    RetempoAudio { at: Time, anchor: bool },
 }
 
 /// A layer for which a stream should run during playback.
@@ -198,6 +202,11 @@ const STILL_PATIENCE: f64 = 10.0;
 const NEAR_RETRY: f64 = 0.5;
 /// Fastest forward speed that still runs on streams with sound; beyond it and backwards: single frames
 pub const MAX_STREAM_RATE: f64 = 2.0;
+
+/// After a speed change during playback the automatic quality does not measure for this long: the
+/// running sound (the clock) keeps the old speed until the new mix takes over (~0.1–0.3 s)
+// shortcut: a fixed time, not the takeover itself; upgrade if slow machines take longer and lower the quality
+const RETEMPO_SETTLE: f64 = 0.5;
 
 /// Does this speed run on streams with sound?
 fn stream_rate(rate: f64) -> bool {
@@ -332,6 +341,8 @@ pub struct PlayCore<S: Source> {
     jumps: u64,
     win_start: f64,
     win_catch_up: bool,
+    /// no measurement window before this time (speed change: the sound takes over a little later)
+    win_hold: f64,
     pub quality: AutoQuality,
     /// catch up on purpose (can be turned off only for comparison measurements)
     pub catch_up: bool,
@@ -369,6 +380,7 @@ impl<S: Source> Default for PlayCore<S> {
             jumps: 0,
             win_start: 0.0,
             win_catch_up: false,
+            win_hold: 0.0,
             quality: AutoQuality::default(),
             catch_up: true,
             stats: Stats::default(),
@@ -424,18 +436,17 @@ impl<S: Source> PlayCore<S> {
     }
 
     /// Change the speed of a running playback at the place reached: streams stay, the sound is mixed anew
-    /// (until it arrives the clock runs on system time).
+    /// at the new speed; the running sound (and with it the clock and the picture) keeps its speed until
+    /// the new mix takes over (without running sound the clock runs on system time at the new speed).
     pub fn set_rate(&mut self, rate: f64, now: f64) {
         if !self.playing() || (rate - self.rate).abs() < 1e-6 {
             return;
         }
         self.rate = rate;
         // the automatic quality counts frames against the speed: a window across the change would
-        // look like a stream that is too slow
-        self.win_start = now;
-        self.win_catch_up = false;
+        // look like a stream that is too slow; the sound takes over the new speed only a little later
+        self.win_hold = now + RETEMPO_SETTLE;
         for s in self.cur.values_mut() {
-            s.win_frames = 0;
             s.behind_since = None;
         }
         let anchor = self.mode == Mode::Playing;
@@ -443,7 +454,11 @@ impl<S: Source> PlayCore<S> {
             self.audio_due = None;
             self.clock = Some((now, self.pos));
         }
-        self.start_audio(self.pos, anchor);
+        if stream_rate(rate) {
+            self.cmds.push(Cmd::RetempoAudio { at: self.pos, anchor });
+        } else {
+            self.start_audio(self.pos, anchor);
+        }
     }
     #[cfg(test)]
     /// Layer with the last delivered frame (`None`: none ever came)
@@ -807,7 +822,7 @@ impl<S: Source> PlayCore<S> {
     /// When stopped back to full quality; while buffering and paused the level stays (otherwise
     /// resuming would need new streams), measured only while playing.
     fn measure(&mut self, now: f64, max: usize) {
-        if self.mode != Mode::Playing {
+        if self.mode != Mode::Playing || now < self.win_hold {
             if self.mode == Mode::Stopped || max == 0 {
                 self.quality.decide(now, None, max, false);
             }

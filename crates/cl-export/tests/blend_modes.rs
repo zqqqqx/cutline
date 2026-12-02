@@ -113,7 +113,7 @@ fn blend_modes_export_as_the_formula() {
     let (back, top) = (normal[5], normal[22]);
     let backf = back.map(|v| v as f32);
     let mut bad = Vec::new();
-    for m in [Blend::Multiply, Blend::Screen, Blend::Add, Blend::Darken, Blend::Lighten] {
+    for m in Blend::ALL.into_iter().filter(|m| !m.is_normal()) {
         let p = project(m);
         // full export and a range from 0.6 s (starts inside the first blended clip)
         for (name, range) in [("full", None), ("range", Some((0.6, 1.4)))] {
@@ -150,7 +150,7 @@ fn blended_clip_over_empty_area_stays_in_a_transparent_export() {
     }
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let mut bad = Vec::new();
-    for m in [Blend::Multiply, Blend::Screen, Blend::Add, Blend::Darken, Blend::Lighten] {
+    for m in Blend::ALL.into_iter().filter(|m| !m.is_normal()) {
         let mut p = project(m);
         p.timeline.tracks.remove(0);
         let mut s = ExportSettings::from_project(&p);

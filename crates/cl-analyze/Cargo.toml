@@ -8,6 +8,9 @@ license.workspace = true
 [dependencies]
 cl-media.workspace = true
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "ndarray", "api-24"] }
+# SentencePiece for the translation models (pure Rust, no dependencies; matched MarianTokenizer exactly on 2 × 1000 lines)
+sentencepiece-rust = "=0.1.1"
+serde_json.workspace = true
 
 # DirectML for object cut-out on the graphics card (runtime loaded from the model folder)
 [target.'cfg(windows)'.dependencies]

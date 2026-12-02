@@ -151,6 +151,7 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("snap", "Snapping", &["N"]),
     ("voiceover", "Voiceover", &["R"]),
     ("max", "Large player", &["F"]),
+    ("scopes", "Scopes", &[]),
     // Playback volume (no default key: M is „Add marker“)
     ("playback_mute", "Mute playback", &[]),
     ("playback_louder", "Playback louder", &[]),
@@ -244,6 +245,7 @@ pub fn icon(id: &str) -> &'static str {
         "magnet" => i::MAGNET,
         "snap" => i::ARROWS_IN_LINE_HORIZONTAL,
         "voiceover" => i::MICROPHONE,
+        "scopes" => i::CHART_BAR,
         "new_project" => i::FILE_PLUS,
         "import" => i::FILE_ARROW_DOWN,
         "import_project" => i::DOWNLOAD_SIMPLE,

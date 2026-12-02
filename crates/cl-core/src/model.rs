@@ -47,7 +47,7 @@ id_type!(MediaId);
 
 /// Raise this whenever a field is added whose loss would change the user's edit: older versions
 /// then refuse the file instead of loading it and saving it back without that field.
-pub const PROJECT_SCHEMA_VERSION: u32 = 9;
+pub const PROJECT_SCHEMA_VERSION: u32 = 10;
 
 /// Up to this version bundled content had its old (German) ids and file names: such a project is
 /// converted when it is opened (see [`crate::legacy`]) and saved in the current version from then on.

@@ -2492,6 +2492,7 @@ impl App {
     }
 
     fn set_frame(&mut self, ctx: &egui::Context, clip: ClipId, key: u64, f: &cl_media::RgbaFrame) {
+        self.scopes.feed(clip, f, self.playing, ctx.input(|i| i.time));
         if matches!(self.pick, Some(crate::pro::Pick::Chroma(c)) if c == clip) {
             self.frame_cpu = Some((clip, f.clone()));
         }
@@ -3095,6 +3096,8 @@ impl App {
                 theme::TEXT_DIM(),
             );
         }
+        let ids: Vec<ClipId> = layers.iter().map(|l| l.clip.id).collect();
+        self.scopes.show(ui, canvas.intersect(area), &ids);
         self.player_controls(ui, controls_h);
     }
 
@@ -3116,9 +3119,11 @@ impl App {
         let mut bottom = true;
         // layer with a blend mode: its shapes since this index are redrawn with the mode once it is done
         let mut blended: Option<(usize, Blend)> = None;
+        // a layer reading the colours below: the whole stack is drawn offscreen
+        let mut stack = crate::blend::stack(content, layers.iter().any(|l| l.clip.fx.blend.reads_backdrop()));
         for l in layers {
             if let Some((from, m)) = blended.take() {
-                crate::blend::apply(content, from, m);
+                crate::blend::apply(content, from, m, stack.as_mut());
             }
             let c = &l.clip;
             if !c.fx.blend.is_normal() {
@@ -3259,7 +3264,10 @@ impl App {
             }
         }
         if let Some((from, m)) = blended {
-            crate::blend::apply(content, from, m);
+            crate::blend::apply(content, from, m, stack.as_mut());
+        }
+        if let Some(s) = stack {
+            s.finish(content);
         }
         regions
     }
@@ -3707,6 +3715,9 @@ impl App {
             }
             if theme::icon_button(ui, icon::MONITOR_PLAY, "Preview in its own window (second screen, double-click or F11 = fullscreen)", true, self.ext_preview).clicked() {
                 self.ext_preview = !self.ext_preview;
+            }
+            if theme::icon_button(ui, icon::CHART_BAR, "Scopes", true, self.scopes.on).clicked() {
+                self.toggle_scopes();
             }
             self.player_zoom_chip(ui, compact);
             // chip short (½, ¼), tooltip with the same words as everywhere: Full, Half, Quarter
