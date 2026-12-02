@@ -1013,6 +1013,20 @@ impl App {
                         self.toast(format!("{} {}", icon::CHECK, crate::tr("Cache cleared")));
                     }
                 });
+                // renders of compound clips (shared by all projects, inside the cache above; kept below
+                // a cap): those the open project does not use can go, they render again when needed
+                if self.compounds.size.is_none_or(|(t, _)| t.elapsed().as_secs_f32() > 2.0) {
+                    self.compounds.size = Some((std::time::Instant::now(), paths::dir_size(cl_core::compound_dir())));
+                }
+                let renders = self.compounds.size.map(|c| c.1).unwrap_or(0);
+                theme::row(ui, "Compound clip renders", |ui| {
+                    ui.label(RichText::new(crate::props::fmt_bytes(renders)).strong());
+                    if ui.add(theme::secondary(format!("{}  Remove unused", icon::BROOM))).clicked() {
+                        self.clear_unused_renders();
+                        self.cache_size = None;
+                        self.toast(format!("{} {}", icon::CHECK, crate::tr("Cache cleared")));
+                    }
+                });
                 theme::row(ui, "Clean up", |ui| {
                     let name = |d: u32| match d {
                         0 => crate::tr("Never"),

@@ -857,8 +857,23 @@ struct ViewCache {
 }
 
 /// Missing media per background check ([`crate::loading::Presence`]): no file access per frame
+/// Double-click on a compound: it opens only from the clip body with the select tool, not on a
+/// trim edge, a keyframe or with the blade (two quick cuts).
+fn opens_compound(tool: Tool, on_edge: bool, on_key: bool) -> bool {
+    tool == Tool::Select && !on_edge && !on_key
+}
+
+#[test]
+fn double_click_opens_a_compound_only_on_its_body() {
+    assert!(opens_compound(Tool::Select, false, false));
+    assert!(!opens_compound(Tool::Select, true, false), "trim edge");
+    assert!(!opens_compound(Tool::Select, false, true), "keyframe");
+    assert!(!opens_compound(Tool::Blade, false, false), "blade");
+}
+
 fn missing_media(media: &[MediaRef], presence: &crate::loading::Presence) -> HashSet<MediaId> {
-    media.iter().filter(|m| !presence.get(&m.path)).map(|m| m.id).collect()
+    // a compound being rendered shows its progress instead
+    media.iter().filter(|m| !presence.get(&m.path) && !cl_core::is_compound_path(&m.path)).map(|m| m.id).collect()
 }
 
 impl ViewCache {
@@ -1377,6 +1392,7 @@ impl App {
     }
 
     pub fn timeline_panel(&mut self, ui: &mut egui::Ui) {
+        self.compound_crumbs(ui);
         self.timeline_toolbar(ui);
         ui.add_space(2.0);
         self.timeline_canvas(ui);
@@ -2093,7 +2109,8 @@ impl App {
             .zip(self.timeline.last_click)
             .is_some_and(|(a, b)| a.distance(b) < 6.0);
         if resp.double_clicked() && same_spot {
-            if let Some((c, _, _)) = resp.interact_pointer_pos().and_then(hit) {
+            let at = resp.interact_pointer_pos();
+            if let Some((c, edge, _)) = at.and_then(hit) {
                 if self
                     .project
                     .find_clip(c)
@@ -2101,6 +2118,9 @@ impl App {
                 {
                     self.clip_tab = crate::app::ClipTab::Text;
                     self.focus_text = true;
+                } else if opens_compound(tool, edge.is_some(), at.and_then(|p| key_hit(p)).is_some()) {
+                    // a compound opens (other clips: nothing)
+                    self.open_compound(c);
                 }
             }
         }
@@ -2922,6 +2942,7 @@ impl App {
                 };
                 self.draw_clip(pc, &c, tr, cr, lanes_clip, rect.right(), x0, is_ghost, missing, rooms.0, labels, w);
                 self.proxy_line(ctx, pc, &c, cr);
+                self.compound_line(pc, &c, cr);
                 if missing && hovered_clip == Some(c.id) {
                     egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new(("missing", c.id)), |ui| {
                         ui.label(crate::tr("File missing"));
@@ -3877,6 +3898,16 @@ impl App {
                     && menu_item(ui, icon::SELECTION_SLASH, "Ungroup", &self.key_of("ungroup"))
                 {
                     self.group_selection(false);
+                }
+                if menu_item(ui, icon::STACK_PLUS, "Create compound clip", &self.key_of("compound")) {
+                    self.create_compound();
+                }
+                let compound = matches!(c.content, ClipContent::Media { media, .. } if self.project.compound_of(media).is_some());
+                if compound && menu_item(ui, icon::STACK, "Open compound clip", "") {
+                    self.open_compound(c.id);
+                }
+                if compound && menu_item(ui, icon::STACK_MINUS, "Dissolve compound clip", &self.key_of("dissolve_compound")) {
+                    self.dissolve_compounds();
                 }
                 if menu_item(ui, icon::TRASH, "Delete", "Del") {
                     self.delete_selected();

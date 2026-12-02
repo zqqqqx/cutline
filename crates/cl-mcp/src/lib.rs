@@ -297,6 +297,8 @@ impl McpServer {
                     "clips": p.timeline.tracks.iter().map(|t| t.clips.len()).sum::<usize>(),
                     "media": p.media.len(),
                     "main_track_magnet": p.settings.main_track_magnet,
+                    // open compound clips, outermost first: the timeline tools work inside the last
+                    "open": p.open.iter().filter_map(|o| p.sequences.iter().find(|s| s.id == o.0).map(|s| s.name.clone())).collect::<Vec<_>>(),
                 }))
             }
             "list_timeline" => Ok(timeline_json(self.doc.lock().unwrap().project())),
@@ -1108,6 +1110,39 @@ mod tests {
         let r = call(&s, "apply_ops", json!({"ops":[{"op":"add_project_font","path":"C:/Users/x/.ssh/id_ed25519"}]}));
         assert_eq!(r["isError"], true, "{r}");
         assert!(s.doc.lock().unwrap().project().project_fonts.is_empty());
+    }
+
+    /// Compound clips through raw ops: create and dissolve go through `apply_ops` (one step each),
+    /// the timeline names the compound, and its render path cannot be pointed at another file.
+    #[test]
+    fn compound_ops_pass_and_render_path_stays_its_own() {
+        let s = server();
+        let text = |at: f64| json!({"op":"add_clip","track":null,"clip":serde_json::to_value(Clip::new(ClipContent::Text(TextStyle::default()), Time::from_secs_f64(at), Time::from_secs_f64(1.0))).unwrap()});
+        assert_eq!(call(&s, "apply_ops", json!({"ops":[text(0.0), text(2.0)]}))["isError"], false);
+        let ids: Vec<String> = s.doc.lock().unwrap().project().timeline.tracks.iter().flat_map(|t| &t.clips).map(|c| c.id.to_string()).collect();
+        let r = call(&s, "apply_ops", json!({"ops":[{"op":"create_compound","clips":ids,"name":"Scene"}]}));
+        assert_eq!(r["isError"], false, "{r}");
+        let tl = call(&s, "list_timeline", json!({}));
+        assert!(tl.to_string().contains("\"label\":\"Scene\""), "{tl}");
+        let (media, path, clip) = {
+            let d = s.doc.lock().unwrap();
+            let p = d.project();
+            let m = &p.media[0];
+            (m.id, m.path.clone(), p.timeline.tracks.iter().flat_map(|t| &t.clips).next().unwrap().id)
+        };
+        assert!(cl_core::is_compound_path(&path));
+        // inside: project_info names the open compound
+        let seq = s.doc.lock().unwrap().project().sequences[0].id;
+        assert!(s.doc.lock().unwrap().enter(seq));
+        assert_eq!(call(&s, "project_info", json!({}))["structuredContent"]["open"], json!(["Scene"]));
+        assert!(s.doc.lock().unwrap().leave());
+        let r = call(&s, "apply_ops", json!({"ops":[{"op":"relink_media","media":media.to_string(),"path":"C:/Users/x/private.mov"}]}));
+        assert_eq!(r["isError"], true, "{r}");
+        assert_eq!(s.doc.lock().unwrap().project().media[0].path, path);
+        let r = call(&s, "apply_ops", json!({"ops":[{"op":"dissolve_compound","clip":clip.to_string()}]}));
+        assert_eq!(r["isError"], false, "{r}");
+        assert!(s.doc.lock().unwrap().project().sequences.is_empty());
+        assert_eq!(s.doc.lock().unwrap().undo_entries().len(), 4);
     }
 
     #[test]

@@ -64,7 +64,15 @@ impl Document {
         }
         let label = op.label();
         let before = self.project.clone();
-        match op.apply(&mut self.project) {
+        let r = op.apply(&mut self.project);
+        // renders follow every change their content depends on (inner media, project size, fonts);
+        // the ops change a compound's content only in create (which refreshes itself), an edit
+        // anywhere else costs nothing here
+        let p = &self.project;
+        if r.is_ok() && !p.sequences.is_empty() && (p.settings != before.settings || p.media != before.media || p.project_fonts != before.project_fonts) {
+            self.project.refresh_compounds();
+        }
+        match r {
             // Nothing changed (e.g. a field writes the same value again): no history step
             Ok(out) if self.project == before => Ok(out),
             Ok(out) => {
@@ -76,7 +84,7 @@ impl Document {
                 });
                 // A step is a full copy (measured ≈1.1 KB per clip): at most ≈100,000
                 // clip copies (≈110 MB), at least 10 steps; up to 1000 clips it stays at 100
-                let clips: usize = self.project.timeline.tracks.iter().map(|t| t.clips.len()).sum();
+                let clips: usize = self.project.timelines().flat_map(|tl| &tl.tracks).map(|t| t.clips.len()).sum();
                 let cap = (100_000 / clips.max(1)).max(10).min(self.max_history);
                 if self.undo.len() > cap {
                     self.undo.drain(..self.undo.len() - cap);
@@ -90,6 +98,34 @@ impl Document {
                 Err(e)
             }
         }
+    }
+
+    /// Open compound `seq` (its content becomes `project().timeline`). No history step: the
+    /// snapshots carry the open levels, so undo and redo return to the level an edit was made in.
+    pub fn enter(&mut self, seq: crate::SequenceId) -> bool {
+        let ok = self.project.enter_level(seq);
+        if ok {
+            self.level_changed();
+        }
+        ok
+    }
+
+    /// Close the innermost open compound: its render name follows the edits (and those of every
+    /// compound around it), clips showing a now shorter content end with it. No history step.
+    pub fn leave(&mut self) -> bool {
+        let ok = self.project.leave_level();
+        if ok {
+            self.project.refresh_compounds();
+            crate::ops::clamp_to_compounds(&mut self.project);
+            self.level_changed();
+        }
+        ok
+    }
+
+    fn level_changed(&mut self) {
+        self.revision += 1;
+        // like an undo: the steps since an earlier revision are no longer all new ones
+        self.jumped = self.revision;
     }
 
     pub fn undo(&mut self) -> Result<String> {
@@ -802,6 +838,38 @@ mod tests {
         d.redo().unwrap();
         assert!(!d.squash_since(rev));
         assert_eq!(d.undo_entries().len(), 2);
+    }
+
+    /// Bug (review of 0.27.0): every edit hashed the JSON of every compound's content again (40 ms
+    /// per edit with 10,000 clips in compounds). Now an edit elsewhere hashes nothing, and leaving
+    /// one of two compounds hashes only that one.
+    #[test]
+    fn edits_hash_only_changed_compound_contents() {
+        let hashes = || crate::model::KEY_HASHES.with(|n| n.get());
+        let mut d = Document::new(Project::new("h"));
+        let mut ids = Vec::new();
+        for at in [0.0, 5.0, 10.0] {
+            let c = Clip::new(ClipContent::Text(TextStyle::default()), Time::from_secs_f64(at), Time::from_secs_f64(1.0));
+            ids.push(c.id);
+            d.apply(EditOp::AddClip { track: None, clip: c }, OpSource::Ui).unwrap();
+        }
+        let comp = |d: &mut Document, c: ClipId| match d.apply(EditOp::CreateCompound { clips: vec![c], name: "C".into() }, OpSource::Ui).unwrap() {
+            OpOutput::Clip(c) => c,
+            _ => panic!(),
+        };
+        let a = comp(&mut d, ids[0]);
+        comp(&mut d, ids[1]);
+        let n = hashes();
+        d.apply(EditOp::SetOpacity { clip: ids[2], opacity: 0.5 }, OpSource::Ui).unwrap();
+        assert_eq!(hashes(), n, "an edit outside the compounds");
+        let ClipContent::Media { media, .. } = d.project().find_clip(a).unwrap().1.content else { panic!() };
+        let seq = d.project().compound_of(media).unwrap().id;
+        d.enter(seq);
+        let inner = d.project().timeline.tracks[0].clips[0].id;
+        d.apply(EditOp::SetOpacity { clip: inner, opacity: 0.5 }, OpSource::Ui).unwrap();
+        assert_eq!(hashes(), n, "an edit inside");
+        d.leave();
+        assert_eq!(hashes(), n + 1, "only the left compound");
     }
 
     #[test]

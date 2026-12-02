@@ -459,7 +459,8 @@ impl App {
 
     /// YouTube chapters from the markers to the clipboard (markers tab, ruler menu).
     pub fn copy_chapters(&mut self, ctx: &egui::Context) {
-        ctx.copy_text(chapters(&self.project.timeline.markers));
+        // the video's chapters: the project's markers, also from inside a compound
+        ctx.copy_text(chapters(&self.root_view().0.timeline.markers));
         self.toast("Chapters copied to the clipboard");
     }
 

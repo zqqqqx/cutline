@@ -128,6 +128,8 @@ pub fn unique_relinks(missing: &[(cl_core::MediaId, PathBuf)], found: &[(String,
 
 /// Archive a project: `<target>/<name>/` with `Media/`, `Fonts/` and the adjusted project.
 pub fn archive(p: &Project, fonts: &[PathBuf], dest_root: &Path) -> Result<PathBuf, String> {
+    // also from inside a compound: the whole project
+    let p = &*p.closed();
     let safe = paths::safe_name(&p.name);
     let dir = (1..)
         .map(|i| {
@@ -169,14 +171,16 @@ fn archive_into(p: &Project, fonts: &[PathBuf], dir: &Path, safe: &str) -> Resul
         std::fs::copy(src, &target).map_err(|e| format!("{}: {e}", src.display()))?;
         Ok(target)
     };
-    for m in &mut out.media {
+    // compound renders stay behind: the archive renders them again where it is opened
+    for m in out.media.iter_mut().filter(|m| !cl_core::is_compound_path(&m.path)) {
         if m.path.is_file() {
             m.path = copy(&m.path)?;
         }
     }
     // files the clips point to (cutout mask under Generated/, LUT), each copied once
     let mut copied = std::collections::HashMap::<String, String>::new();
-    for c in out.timeline.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+    let timelines = std::iter::once(&mut out.timeline).chain(out.sequences.iter_mut().map(|s| &mut s.timeline));
+    for c in timelines.flat_map(|tl| tl.tracks.iter_mut()).flat_map(|t| &mut t.clips) {
         for (f, exts) in [(&mut c.fx.cutout, &["mkv"][..]), (&mut c.fx.lut, &["cube", "3dl"][..])] {
             let Some(f) = f else { continue };
             if !copied.contains_key(f.as_str()) && Path::new(f.as_str()).is_file() && has_ext(Path::new(f.as_str()), exts) {
@@ -310,7 +314,7 @@ impl App {
             .project
             .media
             .iter()
-            .filter(|m| !self.presence.get(&m.path))
+            .filter(|m| !self.presence.get(&m.path) && !cl_core::is_compound_path(&m.path))
             .map(|m| (m.id, m.path.clone()))
             .collect();
         let mut open = true;

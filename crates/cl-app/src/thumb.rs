@@ -316,7 +316,8 @@ impl App {
             return;
         };
         self.thumb = Some(ThumbWin {
-            at: self.playhead.as_secs_f64() as f32,
+            // the video's thumbnail: at the project's playhead, also from inside a compound
+            at: self.root_view().1.as_secs_f64() as f32,
             text: String::new(),
             dir: Arc::new(dir),
             tex: None,
@@ -336,7 +337,7 @@ impl App {
     /// Render the thumbnail with the current settings to `out` (in the background)
     pub fn thumb_save(&mut self, ctx: &egui::Context, out: PathBuf) {
         let (Some(want), Some(w)) = (self.thumb_want(), self.thumb.as_ref()) else { return };
-        let (src, fonts, models, dir) = (self.project.clone(), self.font_files(), self.thumb_models(), w.dir.clone());
+        let (src, fonts, models, dir) = (self.project.closed().into_owned(), self.font_files(), self.thumb_models(), w.dir.clone());
         self.tasks.spawn(ctx, "thumb:save", "Creating thumbnail …", move |_, cancel| {
             match render(&src, &want, &fonts, models.as_ref(), dir.path(), &out, cancel) {
                 Ok(()) => TaskDone::Run(Box::new(move |app: &mut App| {
@@ -367,7 +368,7 @@ impl App {
         }
         w.asked = Some(want.clone());
         let dir = w.dir.clone();
-        let (src, fonts, models, ctx2) = (self.project.clone(), self.font_files(), self.thumb_models(), ctx.clone());
+        let (src, fonts, models, ctx2) = (self.project.closed().into_owned(), self.font_files(), self.thumb_models(), ctx.clone());
         self.tasks.spawn(ctx, "thumb", "Thumbnail preview …", move |_, cancel| {
             let t0 = std::time::Instant::now();
             let png = dir.path().join("preview.png");

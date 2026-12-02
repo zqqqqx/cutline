@@ -467,7 +467,8 @@ impl App {
                     kind_cat(m.kind),
                 )
             })
-            .filter(|m| !m.path.starts_with(&stickers) && !m.path.starts_with(&sfx))
+            // shortcut: compound renders stay out until the panel lists compounds by name (stage 3)
+            .filter(|m| !m.path.starts_with(&stickers) && !m.path.starts_with(&sfx) && !cl_core::is_compound_path(&m.path))
             .cloned()
             .collect();
         let ed = self.lib_arrange(ui, area, &cat, &q, &mut media, |m| format!("media:{}", m.id));

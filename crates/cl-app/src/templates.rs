@@ -240,6 +240,12 @@ impl App {
 
     /// Insert a template into the open project (`mode`: 0 start, 1 playhead, 2 end), one undo step.
     fn insert_template(&mut self, tpl: &Project, mode: u8) {
+        // shortcut: a compound's content does not come along yet (it would arrive as a clip of a
+        // render nothing can make again); stage 3 inserts it, until then like paste: refused
+        if !tpl.sequences.is_empty() {
+            self.toast_err("Templates with compound clips can only be opened as a new project");
+            return;
+        }
         let at = match mode {
             0 => Time::ZERO,
             1 => self.playhead,
@@ -474,6 +480,22 @@ mod tests {
 
     fn clip(m: &MediaRef, start: f64, dur: f64) -> Clip {
         Clip::new(ClipContent::Media { media: m.id, kind: m.kind }, Time::from_secs_f64(start), Time::from_secs_f64(dur))
+    }
+
+    /// Bug (review of 0.27.0): a template with a compound clip was inserted without the compound's
+    /// content, leaving a clip on a render nothing could make again. Refused now, like paste.
+    #[test]
+    fn template_with_a_compound_is_not_inserted() {
+        let mut app = crate::saving::tests::test_app();
+        let mut d = Document::new(Project::new("T"));
+        let c = Clip::new(ClipContent::Text(TextStyle::default()), Time::ZERO, Time::from_secs_f64(1.0));
+        let id = c.id;
+        d.apply(EditOp::AddClip { track: None, clip: c }, OpSource::Ui).unwrap();
+        d.apply(EditOp::CreateCompound { clips: vec![id], name: "C".into() }, OpSource::Ui).unwrap();
+        app.set_doc(Project::new("Target"));
+        app.insert_template(d.project(), 0);
+        assert!(app.project.timeline.tracks.iter().all(|t| t.clips.is_empty()) && app.project.media.is_empty());
+        assert!(app.toasts.iter().any(|t| t.0.contains("compound")));
     }
 
     /// like `insert_template`: the overlay track first if needed, then the batch

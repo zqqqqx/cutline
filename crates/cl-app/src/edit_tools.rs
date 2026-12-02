@@ -364,6 +364,47 @@ impl App {
         });
     }
 
+    /// Alt+G: the selection (whole groups) becomes one compound clip, named „Compound 1“, „Compound 2“ …
+    pub fn create_compound(&mut self) {
+        self.expand_groups();
+        let clips = self.selection();
+        if clips.is_empty() {
+            return;
+        }
+        let taken = |n: &String| self.project.sequences.iter().any(|s| &s.name == n);
+        let name = (1..).map(|n| crate::tr(format!("Compound {n}"))).find(|n| !taken(n)).expect("a free number");
+        if let Some(cl_core::OpOutput::Clip(c)) = self.apply(EditOp::CreateCompound { clips, name }) {
+            self.select_only(Some(c));
+        }
+    }
+
+    /// The selected compound clips back into their clips, as one step. Their own speed, effects
+    /// and look go: a message says so.
+    pub fn dissolve_compounds(&mut self) {
+        let compounds: Vec<Clip> = self
+            .selection()
+            .iter()
+            .filter_map(|id| self.project.find_clip(*id).map(|(_, c)| c.clone()))
+            .filter(|c| matches!(c.content, ClipContent::Media { media, .. } if self.project.compound_of(media).is_some()))
+            .collect();
+        let own = compounds.iter().any(|c| {
+            let plain = Clip::new(c.content.clone(), c.start, c.duration);
+            (c.speed, &c.fx, c.transform, c.opacity, &c.keyframes, &c.anim, c.crop, c.volume_db, &c.audio, &c.transition_out)
+                != (plain.speed, &plain.fx, plain.transform, plain.opacity, &plain.keyframes, &plain.anim, plain.crop, plain.volume_db, &plain.audio, &plain.transition_out)
+        });
+        let ops: Vec<EditOp> = compounds.iter().map(|c| EditOp::DissolveCompound { clip: c.id }).collect();
+        if ops.is_empty() {
+            return;
+        }
+        let label = ops[0].label();
+        if self.apply(EditOp::Batch { label, ops }).is_some() {
+            self.select_only(None);
+            if own {
+                self.toast("The compound clip's own speed, effects and look were dropped");
+            }
+        }
+    }
+
     /// Add all clips of the same group(s) to the selection.
     pub fn expand_groups(&mut self) {
         // one pass over the project with hash sets: a selection of thousands of clips stays cheap

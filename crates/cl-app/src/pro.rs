@@ -1164,7 +1164,7 @@ impl App {
                     .set_file_name(format!("{}.srt", self.project.name))
                     .save_file()
                 {
-                    match std::fs::write(&f, cl_export::subtitles_for(&self.project, &f)) {
+                    match std::fs::write(&f, cl_export::subtitles_for(&self.root_view().0, &f)) {
                         Ok(()) => self.toast("Captions saved"),
                         Err(e) => self.toast_err(e.to_string()),
                     }

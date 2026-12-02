@@ -2,7 +2,7 @@ use crate::fx::*;
 use crate::time::{Rational, Time};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 macro_rules! id_type {
     ($name:ident) => {
@@ -44,10 +44,91 @@ impl ClipId {
 }
 id_type!(TrackId);
 id_type!(MediaId);
+id_type!(SequenceId);
 
 /// Raise this whenever a field is added whose loss would change the user's edit: older versions
 /// then refuse the file instead of loading it and saving it back without that field.
-pub const PROJECT_SCHEMA_VERSION: u32 = 10;
+pub const PROJECT_SCHEMA_VERSION: u32 = 11;
+
+/// Compound clips inside compound clips: at most this many levels.
+pub const MAX_NESTING: usize = 8;
+
+static COMPOUND_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Folder of the compound renders; set once at startup, before a project loads.
+pub fn set_compound_dir(dir: PathBuf) {
+    let _ = COMPOUND_DIR.set(dir);
+}
+
+pub fn compound_dir() -> &'static Path {
+    COMPOUND_DIR.get_or_init(|| std::env::temp_dir().join("cutline-compounds"))
+}
+
+/// A render of a compound clip (never relinked, archived or given a proxy).
+pub fn is_compound_path(p: &Path) -> bool {
+    p.parent() == Some(compound_dir())
+}
+
+/// FNV-1a: stable across runs and Rust versions (unlike `DefaultHasher`), so a render keeps its name.
+fn fnv(h: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(h, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3))
+}
+
+const FNV_START: u64 = 0xcbf29ce484222325;
+
+#[cfg(test)]
+thread_local!(pub(crate) static KEY_HASHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+
+/// Content of a compound clip: its own timeline, shown outside as a pre-rendered media file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sequence {
+    pub id: SequenceId,
+    pub name: String,
+    /// The compound's MediaRef in `Project::media` (path = render cache, set by `refresh_compounds`)
+    pub media: MediaId,
+    pub timeline: Timeline,
+    /// Hash of `timeline` as last computed (never saved, never compared)
+    #[serde(skip)]
+    pub key: KeyCache,
+}
+
+/// The render-relevant hash of a sequence's timeline together with the timeline it was made from:
+/// a refresh hashes again only when that timeline changed. Shared by clones (undo snapshots).
+#[derive(Debug, Clone, Default)]
+pub struct KeyCache(std::sync::Arc<std::sync::Mutex<Option<(Timeline, u64)>>>);
+
+impl PartialEq for KeyCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Sequence {
+    /// Hash of what the render depends on in the timeline: not names, locks, track heights, markers,
+    /// beats, cut-out marks, labels or groups (changing those must not start a new render).
+    fn timeline_key(&self) -> u64 {
+        let mut g = self.key.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((tl, k)) = &*g {
+            if *tl == self.timeline {
+                return *k;
+            }
+        }
+        #[cfg(test)]
+        KEY_HASHES.with(|n| n.set(n.get() + 1));
+        let mut t = self.timeline.clone();
+        t.markers.clear();
+        for tr in &mut t.tracks {
+            (tr.name, tr.locked, tr.collapsed, tr.height) = (None, false, false, 1.0);
+            for c in &mut tr.clips {
+                c.beats.clear();
+                (c.roto, c.label, c.group) = (None, None, None);
+            }
+        }
+        let k = fnv(FNV_START, serde_json::to_string(&t).unwrap_or_default().as_bytes());
+        *g = Some((self.timeline.clone(), k));
+        k
+    }
+}
 
 /// Up to this version bundled content had its old (German) ids and file names: such a project is
 /// converted when it is opened (see [`crate::legacy`]) and saved in the current version from then on.
@@ -65,6 +146,14 @@ pub struct Project {
     pub timeline: Timeline,
     /// Fonts that apply only to this project (copied along when archiving).
     pub project_fonts: Vec<PathBuf>,
+    /// Contents of the compound clips
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequences: Vec<Sequence>,
+    /// Open compounds, innermost last: the sequence and the timeline of the level around it. While
+    /// one is open its content is `timeline` (its entry in `sequences` is stale). Never saved: see
+    /// [`Project::closed`].
+    #[serde(skip)]
+    pub open: Vec<(SequenceId, Timeline)>,
 }
 
 impl Project {
@@ -76,11 +165,214 @@ impl Project {
             media: Vec::new(),
             timeline: Timeline::default(),
             project_fonts: Vec::new(),
+            sequences: Vec::new(),
+            open: Vec::new(),
         }
+    }
+
+    /// The whole project with every open level put back (saving, export, archive): as a file has it.
+    pub fn closed(&self) -> std::borrow::Cow<'_, Project> {
+        if self.open.is_empty() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut p = self.clone();
+        while p.leave_level() {}
+        p.refresh_compounds();
+        // as leaving does: clips of a now shorter (or empty) content end with it
+        crate::ops::clamp_to_compounds(&mut p);
+        std::borrow::Cow::Owned(p)
+    }
+
+    /// Show the content of compound `id` as `timeline` (one level deeper). `false`: no such
+    /// sequence, or it is open already.
+    pub fn enter_level(&mut self, id: SequenceId) -> bool {
+        if self.open.iter().any(|o| o.0 == id) {
+            return false;
+        }
+        let Some(s) = self.sequences.iter().find(|s| s.id == id) else { return false };
+        let parent = std::mem::replace(&mut self.timeline, s.timeline.clone());
+        self.open.push((id, parent));
+        true
+    }
+
+    /// One level out: the open content back into its sequence. `false` at the root.
+    pub fn leave_level(&mut self) -> bool {
+        let Some((id, parent)) = self.open.pop() else { return false };
+        let inner = std::mem::replace(&mut self.timeline, parent);
+        if let Some(s) = self.sequences.iter_mut().find(|s| s.id == id) {
+            s.timeline = inner;
+        }
+        true
+    }
+
+    /// Does the content of compound media `m` contain (at any depth) one of `targets`?
+    pub fn reaches(&self, m: MediaId, targets: &[SequenceId]) -> bool {
+        let idx = self.seq_index();
+        let Some(&start) = idx.get(&m) else { return false };
+        // each sequence once (shared ones and loops cost nothing extra)
+        let mut seen = vec![false; self.sequences.len()];
+        let mut todo = vec![start];
+        while let Some(i) = todo.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            if targets.contains(&self.sequences[i].id) {
+                return true;
+            }
+            todo.extend(self.nested_in(&self.sequences[i].timeline, &idx));
+        }
+        false
+    }
+
+    /// Sequence index of every compound media.
+    fn seq_index(&self) -> std::collections::HashMap<MediaId, usize> {
+        self.sequences.iter().enumerate().map(|(i, s)| (s.media, i)).collect()
+    }
+
+    /// Compounds used inside `tl` (their sequence indices).
+    fn nested_in(&self, tl: &Timeline, idx: &std::collections::HashMap<MediaId, usize>) -> Vec<usize> {
+        tl.tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .filter_map(|c| match &c.content {
+                ClipContent::Media { media, .. } if visit() => idx.get(media).copied(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Compounds a clip of the project shows, at any depth (their media): from the main timeline
+    /// and the levels around an open compound; `range`: only root clips that overlap it.
+    pub fn used_compounds(&self, range: Option<(Time, Time)>) -> Vec<MediaId> {
+        let idx = self.seq_index();
+        let overlaps = |c: &Clip| range.is_none_or(|(a, b)| c.start < b && c.end() > a);
+        let mut todo: Vec<usize> = std::iter::once(&self.timeline)
+            .chain(self.open.iter().map(|o| &o.1))
+            .flat_map(|tl| tl.tracks.iter().flat_map(|t| &t.clips))
+            .filter(|c| overlaps(c))
+            .filter_map(|c| match &c.content {
+                ClipContent::Media { media, .. } => idx.get(media).copied(),
+                _ => None,
+            })
+            .collect();
+        let mut seen = vec![false; self.sequences.len()];
+        let mut out = Vec::new();
+        while let Some(i) = todo.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            out.push(self.sequences[i].media);
+            todo.extend(self.nested_in(&self.sequences[i].timeline, &idx));
+        }
+        out
     }
 
     pub fn media(&self, id: MediaId) -> Option<&MediaRef> {
         self.media.iter().find(|m| m.id == id)
+    }
+
+    /// The content of a compound clip's media.
+    pub fn compound_of(&self, media: MediaId) -> Option<&Sequence> {
+        self.sequences.iter().find(|s| s.media == media)
+    }
+
+    /// The main timeline, those of all compound clips and, while one is open, the levels around it.
+    pub fn timelines(&self) -> impl Iterator<Item = &Timeline> {
+        std::iter::once(&self.timeline).chain(self.sequences.iter().map(|s| &s.timeline)).chain(self.open.iter().map(|o| &o.1))
+    }
+
+    /// Render name of a compound: hash over everything its picture and sound depend on (inner
+    /// timeline, project size and rate, the media it uses including nested renders, project fonts).
+    /// shortcut: fonts, LUTs and media changed on disk under the same name are not in the key, upgrade with "Render again"
+    fn compound_key(&self, s: &Sequence) -> u64 {
+        fn json<T: Serialize>(v: &T) -> String {
+            serde_json::to_string(v).unwrap_or_default()
+        }
+        let st = &self.settings;
+        let mut h = fnv(FNV_START, &s.timeline_key().to_le_bytes());
+        h = fnv(h, format!("{}x{} {}/{} {}", st.width, st.height, st.fps.num, st.fps.den, json(&st.channels)).as_bytes());
+        let mut seen = std::collections::HashSet::new();
+        for c in s.timeline.tracks.iter().flat_map(|t| &t.clips) {
+            if let Some(m) = match &c.content {
+                ClipContent::Media { media, .. } if seen.insert(*media) => self.media(*media),
+                _ => None,
+            } {
+                h = fnv(h, json(m).as_bytes());
+            }
+        }
+        fnv(h, json(&self.project_fonts).as_bytes())
+    }
+
+    /// Does `tl` play sound (an unmuted media clip whose file has some)?
+    fn audible(&self, tl: &Timeline) -> bool {
+        tl.tracks.iter().filter(|t| !t.muted && matches!(t.kind, TrackKind::Video | TrackKind::Audio)).flat_map(|t| &t.clips).any(|c| match &c.content {
+            ClipContent::Media { media, kind } if *kind != MediaKind::Image => {
+                !c.disabled && self.media(*media).is_some_and(|m| m.has_audio && !c.stream_extracted(m))
+            }
+            _ => false,
+        })
+    }
+
+    /// Bring the compounds' MediaRefs up to date: render path (content key), length, size, sound.
+    /// A missing MediaRef is created (picture if a visual track has clips, otherwise sound only).
+    pub fn refresh_compounds(&mut self) {
+        // inner first: a nested render's new name reaches its parents' keys in the next round
+        for _ in 0..=MAX_NESTING {
+            let mut changed = false;
+            for i in 0..self.sequences.len() {
+                let s = &self.sequences[i];
+                // open: its content is being edited (`timeline`), it renders after leaving
+                if self.open.iter().any(|o| o.0 == s.id) {
+                    continue;
+                }
+                let (key, dur, audio, id) = (self.compound_key(s), s.timeline.duration(), self.audible(&s.timeline), s.media);
+                let visual = s.timeline.tracks.iter().any(|t| t.kind != TrackKind::Audio && !t.clips.is_empty());
+                let (w, h, fps) = (self.settings.width, self.settings.height, self.settings.fps);
+                let m = match self.media.iter().position(|m| m.id == id) {
+                    Some(k) => &mut self.media[k],
+                    None => {
+                        let kind = if visual { MediaKind::Video } else { MediaKind::Audio };
+                        self.media.push(MediaRef {
+                            id,
+                            path: PathBuf::new(),
+                            kind,
+                            duration: Time::ZERO,
+                            width: 0,
+                            height: 0,
+                            fps: None,
+                            has_audio: false,
+                            audio_streams: 0,
+                            video_codec: None,
+                            audio_codec: None,
+                            has_alpha: false,
+                        });
+                        self.media.last_mut().expect("pushed")
+                    }
+                };
+                let video = m.kind != MediaKind::Audio;
+                let want = MediaRef {
+                    id,
+                    path: compound_dir().join(format!("{key:016x}.{}", if video { "mov" } else { "wav" })),
+                    kind: m.kind,
+                    duration: dur,
+                    width: if video { w } else { 0 },
+                    height: if video { h } else { 0 },
+                    fps: video.then_some(fps),
+                    has_audio: audio,
+                    audio_streams: audio as u32,
+                    video_codec: video.then(|| "prores".into()),
+                    audio_codec: audio.then(|| "pcm_s16le".into()),
+                    has_alpha: video,
+                };
+                if *m != want {
+                    *m = want;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     pub fn find_clip(&self, id: ClipId) -> Option<(&Track, &Clip)> {
@@ -91,17 +383,12 @@ impl Project {
     }
 
     pub fn duration(&self) -> Time {
-        self.timeline
-            .tracks
-            .iter()
-            .flat_map(|t| t.clips.iter())
-            .map(|c| c.end())
-            .max()
-            .unwrap_or(Time::ZERO)
+        self.timeline.duration()
     }
 
+    /// The whole project, also while a compound is open (see [`Project::closed`]).
     pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).expect("a project can always be serialized")
+        serde_json::to_string_pretty(&*self.closed()).expect("a project can always be serialized")
     }
 
     /// Version a project file was saved with (`None`: not a project file)
@@ -159,12 +446,23 @@ impl Project {
     /// Brings broken values (hand edits, foreign tools, imports) to valid ones; valid ones stay.
     pub fn sanitize(&mut self) {
         let p = self;
-        for t in &mut p.timeline.tracks {
+        let mut seen = std::collections::HashSet::new();
+        p.sequences.retain(|s| seen.insert(s.media));
+        let tracks = p.timeline.tracks.iter_mut().chain(p.sequences.iter_mut().flat_map(|s| s.timeline.tracks.iter_mut()));
+        for t in tracks {
             // hand edits: into the range of `EditOp::SetTrackVolume` (+1000 dB crashed the AAC encoder)
             t.volume_db = t.volume_db.clamp(*Track::VOLUME_DB.start(), *Track::VOLUME_DB.end());
             t.clips.retain_mut(Clip::sanitize_times);
             // the ops rely on clips sorted by start (binary search for free room)
             t.clips.sort_by_key(|c| c.start);
+        }
+        // compounds that contain themselves or nest deeper than MAX_NESTING: the clip that closes the
+        // loop or goes too deep leaves its sequence
+        let cut = p.nesting().1;
+        for s in &mut p.sequences {
+            for t in &mut s.timeline.tracks {
+                t.clips.retain(|c| !cut.contains(&c.id));
+            }
         }
         if !p.settings.valid() {
             let s = &mut p.settings;
@@ -174,6 +472,65 @@ impl Project {
                 s.fps = Rational::new(30, 1);
             }
         }
+        // after the size: a hand-edited render path is replaced by the real one
+        p.refresh_compounds();
+    }
+
+    /// Levels of every sequence (1 = no compound inside) and the clips that close a loop or nest
+    /// deeper than MAX_NESTING (`sanitize` removes them). Each sequence is walked once, so shared
+    /// content (or a crafted file) costs as many steps as it has clips.
+    fn nesting(&self) -> (Vec<usize>, std::collections::HashSet<ClipId>) {
+        struct Walk<'a> {
+            p: &'a Project,
+            idx: std::collections::HashMap<MediaId, usize>,
+            /// 0: not walked yet
+            height: Vec<usize>,
+            on_path: Vec<bool>,
+            cut: std::collections::HashSet<ClipId>,
+        }
+        impl Walk<'_> {
+            fn walk(&mut self, i: usize, depth: usize) -> usize {
+                self.on_path[i] = true;
+                let mut h = 1;
+                for c in self.p.sequences[i].timeline.tracks.iter().flat_map(|t| &t.clips) {
+                    let ClipContent::Media { media, .. } = &c.content else { continue };
+                    let Some(&j) = self.idx.get(media).filter(|_| visit()) else { continue };
+                    // a loop, or a path already longer than any valid one (keeps the stack small)
+                    if self.on_path[j] || (self.height[j] == 0 && depth >= MAX_NESTING) {
+                        self.cut.insert(c.id);
+                        continue;
+                    }
+                    let hj = if self.height[j] == 0 { self.walk(j, depth + 1) } else { self.height[j] };
+                    if hj + 1 > MAX_NESTING {
+                        self.cut.insert(c.id);
+                    } else {
+                        h = h.max(hj + 1);
+                    }
+                }
+                self.on_path[i] = false;
+                self.height[i] = h;
+                h
+            }
+        }
+        let n = self.sequences.len();
+        let mut w = Walk { p: self, idx: self.seq_index(), height: vec![0; n], on_path: vec![false; n], cut: Default::default() };
+        for i in 0..n {
+            if w.height[i] == 0 {
+                w.walk(i, 1);
+            }
+        }
+        (w.height, w.cut)
+    }
+
+    /// Nesting levels below the sequence of compound media `m` (1 = no compound inside, 0 = no compound).
+    pub fn compound_depth(&self, m: MediaId) -> usize {
+        self.seq_index().get(&m).map_or(0, |&i| self.nesting().0[i])
+    }
+
+    /// [`Self::compound_depth`] of several media at once (one walk): the deepest.
+    pub fn deepest_compound(&self, media: impl IntoIterator<Item = MediaId>) -> usize {
+        let (idx, h) = (self.seq_index(), self.nesting().0);
+        media.into_iter().filter_map(|m| idx.get(&m).map(|&i| h[i])).max().unwrap_or(0)
     }
 }
 
@@ -317,6 +674,12 @@ pub struct Timeline {
     /// Markers (notes, chapters), sorted by time
     #[serde(default)]
     pub markers: Vec<Marker>,
+}
+
+impl Timeline {
+    pub fn duration(&self) -> Time {
+        self.tracks.iter().flat_map(|t| t.clips.iter()).map(|c| c.end()).max().unwrap_or(Time::ZERO)
+    }
 }
 
 /// Marker on the timeline: point in time (optionally with duration), color and note.
@@ -764,11 +1127,14 @@ impl Clip {
     }
     pub fn label(&self, project: &Project) -> String {
         match &self.content {
-            ClipContent::Media { media, .. } => project
-                .media(*media)
-                .and_then(|m| m.path.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Media missing".into()),
+            ClipContent::Media { media, .. } => match project.compound_of(*media) {
+                Some(s) => s.name.clone(),
+                None => project
+                    .media(*media)
+                    .and_then(|m| m.path.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Media missing".into()),
+            },
             ClipContent::Text(t) => t.text.clone(),
             ClipContent::Effect(f) | ClipContent::Filter(f) => f.id.clone(),
         }

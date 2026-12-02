@@ -389,14 +389,7 @@ impl App {
         if !self.epidemic_enabled() || !self.es.cfg.ready() {
             return;
         }
-        let ids: Vec<String> = p
-            .media
-            .iter()
-            .filter(|m| p.timeline.tracks.iter().any(|t| t.clips.iter().any(|c| matches!(&c.content, cl_core::ClipContent::Media { media, .. } if *media == m.id))))
-            .filter_map(|m| self.es.downloads.get(&m.path).cloned())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        let ids = used_tracks(p, &self.es.downloads);
         if ids.is_empty() {
             return;
         }
@@ -945,10 +938,39 @@ fn cached_beats(store: &Path, fetch: impl FnOnce() -> Vec<f64>) -> Vec<f64> {
     b
 }
 
+/// Epidemic track ids of the media a clip uses, also inside compound clips (their sound is in the export)
+fn used_tracks(p: &cl_core::Project, downloads: &BTreeMap<PathBuf, String>) -> Vec<String> {
+    p.media
+        .iter()
+        .filter(|m| p.timelines().flat_map(|tl| &tl.tracks).any(|t| t.clips.iter().any(|c| matches!(&c.content, cl_core::ClipContent::Media { media, .. } if *media == m.id))))
+        .filter_map(|m| downloads.get(&m.path).cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 #[cfg(test)]
 mod store_tests {
     use super::*;
     use std::cell::Cell;
+
+    /// Bug (review of 0.27.0): music inside a compound clip is in the export but was not reported.
+    #[test]
+    fn tracks_inside_compound_clips_are_reported() {
+        use cl_core::*;
+        let mut p = Project::new("r");
+        let m = MediaRef { id: MediaId::new(), path: PathBuf::from("C:/m/song.mp3"), kind: MediaKind::Audio, duration: Time::from_secs_f64(9.0), width: 0, height: 0, fps: None, has_audio: true, audio_streams: 1, video_codec: None, audio_codec: Some("mp3".into()), has_alpha: false };
+        let mut t = Track::new(TrackKind::Audio);
+        let c = Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Audio }, Time::ZERO, Time::from_secs_f64(2.0));
+        let id = c.id;
+        t.clips.push(c);
+        p.media.push(m.clone());
+        p.timeline.tracks.push(t);
+        let mut d = Document::new(p);
+        d.apply(EditOp::CreateCompound { clips: vec![id], name: "C".into() }, OpSource::Ui).unwrap();
+        let downloads = BTreeMap::from([(m.path.clone(), "track-1".to_string())]);
+        assert_eq!(used_tracks(d.project(), &downloads), ["track-1"]);
+    }
 
     #[test]
     fn a_track_is_downloaded_once_and_copied_into_other_projects() {

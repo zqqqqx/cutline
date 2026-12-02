@@ -220,6 +220,8 @@ struct Running {
     job: Arc<Mutex<Option<(bool, Option<PathBuf>)>>>,
     result: Arc<Mutex<Option<Result<(), String>>>>,
     cancel: Arc<AtomicBool>,
+    /// compound clips the background has not rendered yet are rendered first
+    compounds: Arc<AtomicBool>,
     started: Instant,
     src: Queued,
     /// loaded live frames; textures are freed with `Running`
@@ -236,6 +238,8 @@ impl Running {
         let (part, finished) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), Arc::new(Mutex::new(Vec::new())));
         let (pr, ji, rs, cc, c2) = (progress.clone(), job_info.clone(), result.clone(), cancel.clone(), ctx.clone());
         let (pi, fin) = (part.clone(), finished.clone());
+        let compounds = Arc::new(AtomicBool::new(false));
+        let cw = compounds.clone();
         let (p, s2, fonts) = (src.project.clone(), src.settings.clone(), src.fonts.clone());
         let parts: Vec<(Option<(Time, Time)>, PathBuf)> = src.parts.iter().map(|x| (x.range, x.out.clone())).collect();
         let folder = src.group().then(|| src.out.clone());
@@ -257,7 +261,19 @@ impl Running {
             if let Some(d) = &folder {
                 let _ = std::fs::create_dir_all(d);
             }
-            for (i, (range, out)) in parts.iter().enumerate() {
+            // the export reads compound clips from their renders: the missing ones its parts show
+            // first (waits for a running one); a compound no clip in range shows never holds it up
+            let span = parts.iter().try_fold(None::<(Time, Time)>, |acc, (r, _)| r.map(|(a, b)| Some(acc.map_or((a, b), |(x, y)| (x.min(a), y.max(b)))))).flatten();
+            if !cl_export::missing_compounds(&p, &|f| f.is_file(), span).is_empty() {
+                cw.store(true, Ordering::Relaxed);
+                c2.request_repaint();
+                if let Err(e) = cl_export::render_missing_compounds(&p, &resolver, &cc, span) {
+                    first_err = Some(e.to_string());
+                }
+                cw.store(false, Ordering::Relaxed);
+            }
+            let ready = first_err.is_none();
+            for (i, (range, out)) in parts.iter().enumerate().filter(|_| ready) {
                 if cc.load(Ordering::Relaxed) {
                     first_err = Some(cl_export::ExportError::Cancelled.to_string());
                     break;
@@ -306,7 +322,7 @@ impl Running {
             *rs.lock().unwrap() = Some(first_err.map_or(Ok(()), Err));
             c2.request_repaint();
         });
-        Running { progress, part, finished, job: job_info, result, cancel, started: Instant::now(), src, live: Live::default() }
+        Running { progress, part, finished, job: job_info, result, cancel, compounds, started: Instant::now(), src, live: Live::default() }
     }
 
     /// Group: running part and number of parts (from 1)
@@ -1413,7 +1429,8 @@ impl ExportDialog {
                         }
                         None => {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(crate::tr("Preparing …")).color(theme::TEXT()));
+                                let what = if r.compounds.load(Ordering::Relaxed) { "Rendering compound clips …" } else { "Preparing …" };
+                                ui.label(RichText::new(crate::tr(what)).color(theme::TEXT()));
                                 waiting_count(ui, self.queue.len());
                             });
                             ui.add_space(4.0);
@@ -2239,6 +2256,7 @@ fn running(result: Option<Result<(), String>>) -> Running {
         job: Default::default(),
         result: Arc::new(Mutex::new(result)),
         cancel: Default::default(),
+        compounds: Default::default(),
         started: Instant::now(),
         src: queued(&Project::new("t"), Path::new("t.mp4")),
         live: Live::default(),
@@ -3693,4 +3711,35 @@ fn aspect_list_shows_every_shape_without_scrolling() {
             assert!(clip.contains_rect(r) && r.bottom() <= h, "{s} cut off at {w}×{h}: {r:?} in {clip:?}");
         }
     }
+}
+
+/// Bug (review of 0.27.0): opened inside a compound, the export took the compound's In/Out for the
+/// whole project and so wrote the wrong part of the film. It takes the project's own now.
+#[test]
+fn export_from_inside_a_compound_uses_the_projects_range() {
+    use cl_core::{Clip, ClipContent, TextStyle, Track, TrackKind};
+    let mut app = crate::saving::tests::test_app();
+    let mut p = Project::new("R");
+    let mut t = Track::new(TrackKind::Text);
+    t.clips.push(Clip::new(ClipContent::Text(TextStyle::default()), Time::ZERO, Time::from_secs_f64(10.0)));
+    t.clips.push(Clip::new(ClipContent::Text(TextStyle::default()), Time::from_secs_f64(12.0), Time::from_secs_f64(1.0)));
+    let inner = t.clips[1].id;
+    p.timeline.tracks.push(t);
+    app.set_doc(p);
+    app.select_only(Some(inner));
+    app.create_compound();
+    let id = app.selected.unwrap();
+    let s = Time::from_secs_f64;
+    (app.range_in, app.range_out) = (Some(s(1.0)), Some(s(9.0)));
+    app.open_compound(id);
+    (app.range_in, app.range_out) = (Some(s(0.2)), Some(s(0.5)));
+    app.open_export();
+    assert_eq!(app.export.range_avail, Some((s(1.0), s(9.0))));
+    // without a range of its own: none, not the compound's
+    app.leave_compound_to(0);
+    (app.range_in, app.range_out) = (None, None);
+    app.open_compound(id);
+    (app.range_in, app.range_out) = (Some(s(0.2)), Some(s(0.5)));
+    app.open_export();
+    assert_eq!(app.export.range_avail, None);
 }

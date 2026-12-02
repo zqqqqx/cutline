@@ -10,6 +10,7 @@ mod captions;
 mod audio;
 mod brand;
 mod chrome;
+mod compound;
 mod contents;
 mod curves;
 mod devinput;
@@ -129,6 +130,8 @@ fn empty_argument_opens_no_project() {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     app::perf_mark("main");
     let args: Vec<String> = std::env::args().collect();
+    // before any project loads: its compound renders are named there ("Clear cache" includes them)
+    cl_core::set_compound_dir(paths::cache_dir().join("compounds"));
 
     // Headless MCP over stdio: `cutline --mcp project.cutline`
     if let Some(i) = args.iter().position(|a| a == "--mcp") {

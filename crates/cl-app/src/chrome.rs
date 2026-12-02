@@ -392,8 +392,7 @@ impl App {
                     self.tour_rects.insert("export", ex.rect);
                     if ex.on_hover_text(crate::tr("Ctrl+E")).clicked() {
                         self.commit_live();
-                        self.export
-                            .open_for(&self.project, self.project_path.as_deref(), self.revision, self.range_in.zip(self.range_out));
+                        self.open_export();
                     }
                     if theme::icon_button(ui, icon::GEAR_SIX, "Settings (Ctrl+,)", true, false)
                         .clicked()
@@ -429,7 +428,8 @@ impl App {
         }
         // Project name centered
         if !home {
-            let name = self.project.name.clone();
+            // inside a compound: where („Film › Scene 3“)
+            let name = std::iter::once(self.project.name.clone()).chain(self.compound_names()).collect::<Vec<_>>().join("  ›  ");
             let galley =
                 ui.painter()
                     .layout_no_wrap(name, egui::FontId::proportional(theme::FS_TEXT), theme::TEXT());

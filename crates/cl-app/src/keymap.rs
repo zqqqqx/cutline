@@ -134,6 +134,10 @@ pub const ACTIONS: &[(&str, &str, &[&str])] = &[
     ("paste_attrs", "Paste attributes", &["Ctrl+Alt+V"]),
     ("group", "Group", &["Ctrl+G"]),
     ("ungroup", "Ungroup", &["Ctrl+Shift+G"]),
+    ("compound", "Create compound clip", &["Alt+G"]),
+    ("dissolve_compound", "Dissolve compound clip", &[]),
+    // no default key: Esc clears the selection and must not leave a level by surprise
+    ("leave_compound", "Leave compound clip", &[]),
     ("duplicate", "Duplicate", &["Ctrl+D"]),
     ("select_all", "Select all clips", &["Ctrl+A"]),
     ("disable", "Disable clip", &["V"]),

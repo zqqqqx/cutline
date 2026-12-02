@@ -409,6 +409,9 @@ pub struct Job {
     sections: Vec<Section>,
     /// Target size: picture in two passes (see [`run_encode`])
     two_pass: bool,
+    /// Background work (compound renders): FFmpeg below normal priority, paused while this says so
+    /// (argument: paused now)
+    pub pause: Option<fn(bool) -> bool>,
 }
 
 /// A section of a large export (see `sections.rs`).
@@ -700,6 +703,7 @@ fn build_single(p: &Project, s: &ExportSettings, fonts: FontResolver, out: &Path
         frames: dur.as_secs_f64() * s.fps.num as f64 / s.fps.den.max(1) as f64,
         sections: Vec::new(),
         two_pass: s.target_mb.is_some() && s.target_possible(),
+        pause: None,
     })
 }
 
@@ -1014,6 +1018,7 @@ fn build_sections(
         frames: dur.as_secs_f64() * s.fps.as_f64(),
         sections: secs,
         two_pass: s.target_mb.is_some() && s.target_possible(),
+        pause: None,
     })
 }
 
@@ -1038,6 +1043,123 @@ fn missing_media(p: &Project, start: Time, end: Time) -> Vec<String> {
         }
     }
     v
+}
+
+/// What a compound renders: the project with the sequence's timeline at the size and rate its
+/// render name was made for (a reframed export copy must not render another size under that name).
+pub fn compound_project(p: &Project, seq: &Sequence, m: &MediaRef) -> Project {
+    let mut inner = Project { timeline: seq.timeline.clone(), ..p.clone() };
+    if m.kind != MediaKind::Audio {
+        (inner.settings.width, inner.settings.height) = (m.width, m.height);
+        inner.settings.fps = m.fps.unwrap_or(p.settings.fps);
+    }
+    inner
+}
+
+/// Settings of a compound render (of [`compound_project`]): picture as ProRes 4444 with alpha in MOV
+/// (its sound as PCM in the same file, none without audible clips), sound-only compounds as WAV.
+pub fn compound_settings(inner: &Project, m: &MediaRef) -> ExportSettings {
+    ExportSettings {
+        format: if m.kind == MediaKind::Audio { Format::Wav } else { Format::Mov },
+        codec: Codec::ProRes,
+        transparent: true,
+        include_audio: m.has_audio,
+        chapters: false,
+        ..ExportSettings::from_project(inner)
+    }
+}
+
+/// One compound render at a time in the process (background and export share the work)
+static RENDERING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Render the compound of `media` to its path (the project with the sequence's timeline). A second
+/// caller waits for a running render (`cancel` ends the wait) and finds the file done. `pause`:
+/// background render, see [`Job::pause`].
+pub fn render_compound(p: &Project, media: MediaId, fonts: FontResolver, cancel: &AtomicBool, progress: impl FnMut(f32), pause: Option<fn(bool) -> bool>) -> Result<()> {
+    let (Some(seq), Some(m)) = (p.compound_of(media), p.media(media)) else {
+        return Err(ExportError::MissingMedia(vec![media.to_string()]));
+    };
+    let _one = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ExportError::Cancelled);
+        }
+        match RENDERING.try_lock() {
+            Ok(g) => break g,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    };
+    if m.path.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(compound_dir())?;
+    // about what ProRes 4444 with sound takes (measured: 5 GB per minute at 1080p30)
+    let need = (83e6 * (m.width.max(1) as f64 * m.height.max(1) as f64 / (1920.0 * 1080.0)) * m.fps.map_or(1.0, |f| f.as_f64() / 30.0) * m.duration.as_secs_f64()) as u64;
+    let no_space = |free: u64| ExportError::NoSpace { need: sections::size_text(need), free: sections::size_text(free) };
+    let free = sections::free_space(compound_dir());
+    if let Some(free) = free.filter(|f| *f < need) {
+        return Err(no_space(free));
+    }
+    // a file of its own per process: two windows rendering the same compound do not write into
+    // one file; the finished one takes the render's name
+    let stem = m.path.file_stem().unwrap_or_default().to_string_lossy();
+    let ext = m.path.extension().unwrap_or_default().to_string_lossy();
+    let mine = m.path.with_file_name(format!("{stem}.{}.{ext}", std::process::id()));
+    let inner = compound_project(p, seq, m);
+    let mut job = build(&inner, &compound_settings(&inner, m), fonts, &mine)?;
+    job.pause = pause;
+    match run_with(&job, cancel, progress) {
+        Err(e) if disk_full(&e) => Err(no_space(sections::free_space(compound_dir()).unwrap_or(0))),
+        Err(e) => Err(e),
+        Ok(()) => match std::fs::rename(&mine, &m.path) {
+            Ok(()) => Ok(()),
+            // the other window was faster and its file is in use
+            Err(_) if m.path.is_file() => {
+                let _ = std::fs::remove_file(&mine);
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&mine);
+                Err(e.into())
+            }
+        },
+    }
+}
+
+/// The disk ran full while writing (FFmpeg's message, or the system's)
+fn disk_full(e: &ExportError) -> bool {
+    match e {
+        ExportError::Ffmpeg(s) => s.contains("No space left on device") || s.contains("There is not enough space on the disk"),
+        ExportError::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
+        ExportError::Section { err, .. } => disk_full(err),
+        _ => false,
+    }
+}
+
+/// Compounds a clip uses (in `range`, see [`Project::used_compounds`]) whose render is missing
+/// (`present` says which files exist), those without a missing compound inside first. Empty ones
+/// render nothing (leaving removes their clips).
+pub fn missing_compounds(p: &Project, present: &dyn Fn(&Path) -> bool, range: Option<(Time, Time)>) -> Vec<MediaId> {
+    // an open compound is being edited: it renders once it is left
+    let open = |m: MediaId| p.compound_of(m).is_some_and(|s| p.open.iter().any(|o| o.0 == s.id));
+    let mut todo: Vec<MediaId> = p.used_compounds(range).into_iter().filter(|&m| !open(m)).filter(|m| p.media(*m).is_some_and(|m| m.duration > Time::ZERO && !present(&m.path))).collect();
+    let inside = |outer: MediaId, m: MediaId| {
+        p.compound_of(outer).is_some_and(|s| s.timeline.tracks.iter().flat_map(|t| &t.clips).any(|c| matches!(c.content, ClipContent::Media { media, .. } if media == m)))
+    };
+    let mut out = Vec::new();
+    while let Some(i) = todo.iter().position(|&s| !todo.iter().any(|&o| o != s && inside(s, o))) {
+        out.push(todo.remove(i));
+    }
+    out
+}
+
+/// Render every missing compound, inner ones first (the export: what the background has not
+/// finished yet). Waits for a running background render instead of doing it twice.
+pub fn render_missing_compounds(p: &Project, fonts: FontResolver, cancel: &AtomicBool, range: Option<(Time, Time)>) -> Result<()> {
+    for m in missing_compounds(p, &|f| f.is_file(), range) {
+        render_compound(p, m, fonts, cancel, |_| {}, None)?;
+    }
+    Ok(())
 }
 
 /// "File missing: a.mp4" or "4 files are missing: a.mp4, b.wav, c.png …"
@@ -1338,8 +1460,12 @@ fn video_args(s: &ExportSettings) -> Vec<String> {
 /// Runs a job and reports progress (0..1). `cancel` aborts.
 /// An existing target file stays unchanged on abort or error.
 /// With "Normalize loudness" the measuring run goes first (first [`MEASURE_SHARE`] of the progress).
-pub fn run(job: &Job, cancel: Arc<AtomicBool>, mut progress: impl FnMut(f32)) -> Result<()> {
-    let r = run_job(job, &cancel, &mut progress);
+pub fn run(job: &Job, cancel: Arc<AtomicBool>, progress: impl FnMut(f32)) -> Result<()> {
+    run_with(job, &cancel, progress)
+}
+
+fn run_with(job: &Job, cancel: &AtomicBool, mut progress: impl FnMut(f32)) -> Result<()> {
+    let r = run_job(job, cancel, &mut progress);
     if r.is_err() {
         let _ = std::fs::remove_file(&job.part);
     }
@@ -1634,10 +1760,30 @@ fn without_preview(job: &Job, args: &[String]) -> Option<Vec<String>> {
     Some(args[..i].to_vec())
 }
 
+/// Background job: pause FFmpeg while `pause` says so (its argument: paused now), until `done`.
+/// A cancel resumes it, so the reader sees the next line and ends it.
+fn hold_while(child: &Child, pause: fn(bool) -> bool, cancel: &AtomicBool, done: &AtomicBool) {
+    let mut paused = false;
+    while !done.load(Ordering::Relaxed) {
+        let want = !cancel.load(Ordering::Relaxed) && pause(paused);
+        if want != paused && cl_media::suspend(child, want) {
+            paused = want;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    if paused {
+        cl_media::suspend(child, false);
+    }
+}
+
 /// Starts FFmpeg in the job's work folder; on success returns the error output (log).
 /// `secs` = expected length (progress).
 fn run_ffmpeg(job: &Job, args: &[String], secs: f64, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<String> {
-    let mut child: Child = cl_media::ffmpeg_command()?
+    let mut cmd = cl_media::ffmpeg_command()?;
+    if job.pause.is_some() {
+        cl_media::lower_priority(&mut cmd);
+    }
+    let mut child: Child = cmd
         .args(args)
         .current_dir(job.workdir.path())
         .stdin(Stdio::null())
@@ -1652,21 +1798,30 @@ fn run_ffmpeg(job: &Job, args: &[String], secs: f64, cancel: &AtomicBool, progre
         String::from_utf8_lossy(&b).into_owned()
     });
     let total = secs.max(0.001);
-    for line in BufReader::new(child.stdout.take().expect("piped"))
-        .lines()
-        .map_while(|l| l.ok())
-    {
-        if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(ExportError::Cancelled);
+    let stdout = child.stdout.take().expect("piped");
+    let done = AtomicBool::new(false);
+    let cancelled = std::thread::scope(|sc| {
+        if let Some(pause) = job.pause {
+            let (child, done) = (&child, &done);
+            sc.spawn(move || hold_while(child, pause, cancel, done));
         }
-        if let Some(us) = line
-            .strip_prefix("out_time_us=")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-        {
-            progress((us / 1e6 / total).clamp(0.0, 1.0) as f32);
+        let mut cancelled = false;
+        for line in BufReader::new(stdout).lines().map_while(|l| l.ok()) {
+            if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            if let Some(us) = line.strip_prefix("out_time_us=").and_then(|v| v.trim().parse::<f64>().ok()) {
+                progress((us / 1e6 / total).clamp(0.0, 1.0) as f32);
+            }
         }
+        done.store(true, Ordering::Relaxed);
+        cancelled
+    });
+    if cancelled {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(ExportError::Cancelled);
     }
     let status = child.wait()?;
     let err = err_thread.join().unwrap_or_default();
@@ -1992,6 +2147,17 @@ fn subtitles(p: &Project, ms_sep: char, start: Time, end: Time) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of 0.27.0: a compound render that ran out of disk says so in one message (`NoSpace`),
+    /// whether FFmpeg, the system or a section reported it.
+    #[test]
+    fn a_full_disk_is_recognized() {
+        assert!(disk_full(&ExportError::Ffmpeg("av_interleaved_write_frame(): No space left on device".into())));
+        assert!(disk_full(&ExportError::Io(std::io::Error::from(std::io::ErrorKind::StorageFull))));
+        let sec = ExportError::Section { from: "0".into(), to: "1".into(), err: Box::new(ExportError::Ffmpeg("No space left on device".into())), args: Vec::new() };
+        assert!(disk_full(&sec));
+        assert!(!disk_full(&ExportError::Ffmpeg("Invalid argument".into())) && !disk_full(&ExportError::Cancelled));
+    }
 
     #[test]
     fn range_chapters_start_with_the_running_marker() {

@@ -315,6 +315,9 @@ pub fn reframe(p: &Project, (w2, h2): (u32, u32), fill: bool, focus: &FocusPaths
 /// `captions`: caption tracks and the style applied to them.
 pub fn make_short(p: &Project, a: Time, b: Time, name: &str, captions: Option<(&[TrackId], &CapPreset)>, measure: Measure) -> Project {
     let mut out = p.clone();
+    // inside a compound the highlights are of its content: the short is made of that level alone
+    // (the levels around it stay out, the compounds it uses come along)
+    out.open.clear();
     out.name = name.to_string();
     out.settings.platform = None;
     for t in &mut out.timeline.tracks {
@@ -619,6 +622,28 @@ fn fmt_t(s: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Bug (review of 0.27.0): inside a compound, "Create as shorts" saved the whole film (saving
+    /// puts the open levels back) with a cut compound in it. The short is that level's content.
+    #[test]
+    fn short_from_inside_a_compound_is_that_content() {
+        let mut d = Document::new(Project::new("Film"));
+        let mut ids = Vec::new();
+        for at in [0.0, 50.0] {
+            let c = Clip::new(ClipContent::Text(TextStyle { text: format!("t{at}"), ..Default::default() }), Time::from_secs_f64(at), Time::from_secs_f64(40.0));
+            ids.push(c.id);
+            d.apply(EditOp::AddClip { track: None, clip: c }, OpSource::Ui).unwrap();
+        }
+        let OpOutput::Clip(c) = d.apply(EditOp::CreateCompound { clips: vec![ids[1]], name: "C".into() }, OpSource::Ui).unwrap() else { panic!() };
+        let ClipContent::Media { media, .. } = d.project().find_clip(c).unwrap().1.content else { panic!() };
+        d.enter(d.project().compound_of(media).unwrap().id);
+        let s = make_short(d.project(), Time::from_secs_f64(5.0), Time::from_secs_f64(15.0), "Film – Short 1", None, &rough);
+        let saved = Project::from_json(&s.to_json()).unwrap();
+        let clips: Vec<&Clip> = saved.timeline.tracks.iter().flat_map(|t| &t.clips).collect();
+        assert_eq!(clips.len(), 1, "only the compound's content");
+        assert!(matches!(&clips[0].content, ClipContent::Text(t) if t.text == "t50"));
+        assert!((clips[0].duration.as_secs_f64() - 10.0).abs() < 1e-3);
+    }
 
     #[test]
     fn short_is_trimmed_shifted_and_vertical() {

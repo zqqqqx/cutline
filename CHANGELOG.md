@@ -21,6 +21,18 @@
 
 **Behoben**
 
+## 0.27.0 – 2026-12-02
+
+### English
+
+**New**
+- **Compound clips.** Select clips, even on several tracks, and choose "Create compound clip" in the right-click menu (Alt+G): they become one clip you can move, trim, speed up, fade, blend and give effects like any video. Its content is rendered in the background (a line on the clip shows the progress), the export waits for it. Double-click a compound clip to open it and edit its content like a timeline of its own; the bar above the timeline shows where you are and takes you back out, and the clip renders again with your changes. "Dissolve compound clip" puts the clips back. Projects with compound clips need this version or newer.
+
+### Deutsch
+
+**Neu**
+- **Verbund-Clips.** Clips auswählen, auch auf mehreren Spuren, und im Rechtsklick-Menü „Verbund-Clip erstellen“ wählen (Alt+G): Sie werden zu einem Clip, den du wie jedes Video verschieben, kürzen, beschleunigen, überblenden, mischen und mit Effekten versehen kannst. Sein Inhalt wird im Hintergrund berechnet (eine Linie am Clip zeigt den Fortschritt), der Export wartet darauf. Ein Doppelklick öffnet einen Verbund-Clip, sein Inhalt lässt sich dann wie eine eigene Zeitleiste bearbeiten; die Leiste über der Zeitleiste zeigt, wo du bist, und führt wieder hinaus, danach wird der Clip mit deinen Änderungen neu berechnet. „Verbund-Clip auflösen“ legt die Clips zurück. Projekte mit Verbund-Clips brauchen diese Version oder neuer.
+
 ## 0.26.0 – 2026-12-02
 
 ### English

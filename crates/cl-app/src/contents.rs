@@ -51,6 +51,9 @@ static PACK_NAMES: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, St
 /// technical file names, otherwise like [`cl_core::Clip::label`].
 pub fn clip_title(c: &cl_core::Clip, p: &cl_core::Project) -> String {
     if let cl_core::ClipContent::Media { media, .. } = &c.content {
+        if let Some(s) = p.compound_of(*media) {
+            return format!("{}  {}", icon::STACK, s.name);
+        }
         if let Some(m) = p.media(*media) {
             let pack = |path: &Path| {
                 let mut g = PACK_NAMES.lock().unwrap_or_else(|e| e.into_inner());

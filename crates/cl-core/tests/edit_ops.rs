@@ -47,9 +47,11 @@ fn variant(op: &EditOp) -> &'static str {
         EditOp::RenameTrack { .. } => "RenameTrack",
         EditOp::RippleRange { .. } => "RippleRange",
         EditOp::Batch { .. } => "Batch",
+        EditOp::CreateCompound { .. } => "CreateCompound",
+        EditOp::DissolveCompound { .. } => "DissolveCompound",
     }
 }
-const VARIANTS: usize = 37;
+const VARIANTS: usize = 39;
 
 fn track_of(p: &Project, c: ClipId) -> TrackId {
     p.find_clip(c).unwrap().0.id
@@ -135,6 +137,13 @@ fn every_op_applies_undoes_and_redoes_exactly() {
         Box::new(move |_| EditOp::Batch {
             label: "Five".into(),
             ops: vec![EditOp::SetOpacity { clip: v2, opacity: 0.2 }, EditOp::Rename { name: "B".into() }],
+        }),
+        Box::new(|p| EditOp::CreateCompound {
+            clips: p.timeline.tracks.iter().filter(|t| matches!(t.kind, TrackKind::Text | TrackKind::Audio)).filter_map(|t| t.clips.first()).map(|c| c.id).collect(),
+            name: "Compound 1".into(),
+        }),
+        Box::new(|p| EditOp::DissolveCompound {
+            clip: p.timeline.tracks.iter().flat_map(|t| &t.clips).find(|c| matches!(c.content, ClipContent::Media { media, .. } if p.compound_of(media).is_some())).unwrap().id,
         }),
     ];
     let mut seen = BTreeSet::new();

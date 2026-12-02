@@ -245,6 +245,10 @@ pub struct App {
     pub tpl_dialog: Option<crate::templates::TplDialog>,
     /// Media whose proxy could not be created (do not retry)
     pub proxy_failed: HashSet<MediaId>,
+    /// Background renders of compound clips
+    pub compounds: crate::compound::Compounds,
+    /// The whole project while inside a compound, for the export dialog (per revision)
+    whole: Option<(u64, Arc<Project>)>,
     /// Preview in its own window
     pub ext_preview: bool,
     /// Preview window in full screen (borderless maximized)
@@ -453,7 +457,7 @@ pub struct App {
     /// Saving, autosave and backups in the background
     pub saver: crate::saving::Saver,
     /// Thumbnail already requested (medium, path): not again on every change
-    thumb_requested: HashSet<(MediaId, PathBuf)>,
+    pub(crate) thumb_requested: HashSet<(MediaId, PathBuf)>,
     /// Proxy build: cache, counters, pause
     pub proxies: crate::proxy::ProxyState,
     /// to wake the UI from background jobs
@@ -546,6 +550,8 @@ impl App {
             paste_attrs_open: false,
             tpl_dialog: None,
             proxy_failed: HashSet::new(),
+            compounds: Default::default(),
+            whole: None,
             ext_preview: false,
             ext_full: false,
             play_canvas_px: None,
@@ -894,13 +900,14 @@ impl App {
                 }
             }
             self.request_media_previews();
+            self.sync_levels();
         }
     }
 
     /// Request thumbnails and waveforms of the present media once each (after changes
     /// and when the file check reports something new). No file system access: presence from
     /// the cache, the loading already read the animations of the images.
-    fn request_media_previews(&mut self) {
+    pub(crate) fn request_media_previews(&mut self) {
         let _s = section("request thumbnails");
         // thumbnails first: they are fast and should not wait behind the waveforms of long
         // files (the jobs run in order)
@@ -2016,6 +2023,11 @@ impl App {
         if self.clipboard.is_empty() {
             return;
         }
+        // shortcut: a compound's content does not travel between projects yet (stage 3 brings it)
+        if self.clipboard_media.iter().any(|m| self.project.media(m.id).is_none() && cl_core::is_compound_path(&m.path)) {
+            self.toast_err("Compound clips can only be pasted into the project they come from");
+            return;
+        }
         // origin track or last clicked track at the playhead; taken: push the following ones
         let clips: Vec<(TrackId, Clip)> = self.clipboard_src.iter().copied().zip(self.clipboard.iter().cloned()).collect();
         let items = cl_core::paste_targets(&self.project, &clips, self.paste_track, self.playhead);
@@ -2450,6 +2462,8 @@ impl App {
     /// at revision 0 again – otherwise a restore would be taken as saved).
     pub fn set_doc(&mut self, proj: Project) {
         *self.doc.lock().unwrap_or_else(|e| e.into_inner()) = Document::new(proj);
+        // views of the old project's open compounds do not belong to this one
+        self.compounds.clear_levels();
         self.tasks.next_generation();
         self.drops.list.clear();
         self.revision = u64::MAX;
@@ -3239,8 +3253,7 @@ impl App {
                 "open" => self.open_dialog(),
                 "export" => {
                     self.commit_live();
-                    self.export
-                        .open_for(&self.project, self.project_path.as_deref(), self.revision, self.range_in.zip(self.range_out));
+                    self.open_export();
                 }
                 "select_all" => self.select_all(),
                 "duplicate" => self.duplicate_selection(),
@@ -3305,6 +3318,9 @@ impl App {
                 "paste_attrs" => self.paste_attrs_open = true,
                 "group" => self.group_selection(true),
                 "ungroup" => self.group_selection(false),
+                "compound" => self.create_compound(),
+                "dissolve_compound" => self.dissolve_compounds(),
+                "leave_compound" => self.leave_compound_to(self.project.open.len().saturating_sub(1)),
                 "prev_edit" => self.jump_edit(false),
                 "next_edit" => self.jump_edit(true),
                 "zoom_in" => self.set_ui_scale(ctx, self.ui_scale + 0.1),
@@ -3726,6 +3742,7 @@ impl eframe::App for App {
         if self.screen == Screen::Editor {
             self.ensure_proxies(ctx);
         }
+        self.tick_compounds(ctx);
 
         self.window_frame(ctx);
         // window close button during an export: ask first
@@ -3892,7 +3909,15 @@ impl eframe::App for App {
         }
         self.export.chapters = self.settings.export_chapters;
         self.export.chapter_hint = self.settings.chapter_hint;
-        if let Some(msg) = self.export.show(ctx, &self.project, &fonts_owned, tex, self.revision) {
+        // inside a compound the export still covers the whole project (built once per change)
+        let closed = (self.export.is_open() && !self.project.open.is_empty()).then(|| {
+            if self.whole.as_ref().is_none_or(|w| w.0 != self.revision) {
+                self.whole = Some((self.revision, Arc::new(self.project.closed().into_owned())));
+            }
+            self.whole.as_ref().expect("just set").1.clone()
+        });
+        let whole: &Project = closed.as_deref().unwrap_or(&self.project);
+        if let Some(msg) = self.export.show(ctx, whole, &fonts_owned, tex, self.revision) {
             self.toast(msg);
         }
         if let Some(id) = self.export.take_picked_platform() {

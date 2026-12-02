@@ -67,8 +67,14 @@ const RECHECK: Duration = Duration::from_secs(3);
 
 impl Presence {
     /// Present? Never checked paths count as present until the check says otherwise.
+    /// A compound render counts as missing until seen: nothing may ask for it while it renders.
     pub fn get(&self, p: &Path) -> bool {
-        self.known.get(p).copied().unwrap_or(true)
+        self.known.get(p).copied().unwrap_or_else(|| !cl_core::is_compound_path(p))
+    }
+
+    /// A file just written (a finished compound render)
+    pub fn set(&mut self, p: PathBuf, present: bool) {
+        self.known.insert(p, present);
     }
 
     /// Take over the result of a check (open, import, relink).
@@ -407,7 +413,8 @@ impl App {
         drop(s);
         let s = crate::app::section("load: set the project");
         let n = done.project.media.len();
-        self.missing_open = done.present.values().any(|ok| !ok);
+        // a compound not rendered yet is no missing file: it renders in the background
+        self.missing_open = done.present.iter().any(|(p, ok)| !ok && !cl_core::is_compound_path(p));
         self.presence.set_all(done.present, n);
         self.set_doc(done.project);
         crate::applog::project("opened", &self.project, t0);

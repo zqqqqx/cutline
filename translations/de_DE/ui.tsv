@@ -2118,3 +2118,20 @@ Translating captions …	Untertitel werden übersetzt …
 captions translated	Untertitel übersetzt
 OPUS-MT German ↔ English	OPUS-MT Deutsch ↔ Englisch
 Translate captions between German and English (OPUS-MT by Helsinki-NLP, University of Helsinki; German → English Apache-2.0, English → German CC-BY-4.0)	Untertitel zwischen Deutsch und Englisch übersetzen (OPUS-MT von Helsinki-NLP, Universität Helsinki; Deutsch → Englisch Apache-2.0, Englisch → Deutsch CC-BY-4.0)
+Create compound clip	Verbund-Clip erstellen
+Dissolve compound clip	Verbund-Clip auflösen
+Compound {}	Verbund {}
+Rendering compound clip	Verbund-Clip wird berechnet
+Rendering compound clips …	Verbund-Clips werden berechnet …
+Compound clip could not be rendered: {}	Verbund-Clip konnte nicht berechnet werden: {}
+The compound clip's own speed, effects and look were dropped	Tempo, Effekte und Aussehen des Verbund-Clips wurden entfernt
+Compound clips can only be pasted into the project they come from	Verbund-Clips lassen sich nur in ihr eigenes Projekt einfügen
+Compound clips can be nested at most 8 levels deep	Verbund-Clips lassen sich höchstens 8 Ebenen tief verschachteln
+A reversed compound clip or one with a speed curve cannot be dissolved	Ein rückwärts laufender Verbund-Clip oder einer mit Tempokurve lässt sich nicht auflösen
+Open compound clip	Verbund-Clip öffnen
+Leave compound clip	Verbund-Clip verlassen
+A compound clip cannot contain itself	Ein Verbund-Clip kann sich nicht selbst enthalten
+Compound clip renders	Berechnete Verbund-Clips
+Remove unused	Ungenutzte entfernen
+Templates with compound clips can only be opened as a new project	Vorlagen mit Verbund-Clips lassen sich nur als neues Projekt öffnen
+A sound-only compound clip cannot show pictures	Ein Verbund-Clip nur aus Ton kann kein Bild zeigen

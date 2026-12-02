@@ -327,7 +327,7 @@ pub fn set_picture_missing(missing: bool) {
     PICTURE_MISSING.store(missing, Ordering::Relaxed);
 }
 
-fn pause_now(paused: bool) -> bool {
+pub(crate) fn pause_now(paused: bool) -> bool {
     let behind = BEHIND.load(Ordering::Relaxed) || PICTURE_MISSING.load(Ordering::Relaxed);
     USER_PAUSED.load(Ordering::Relaxed) || want_pause(paused, PLAYING.load(Ordering::Relaxed), behind, idle())
 }

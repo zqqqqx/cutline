@@ -622,8 +622,11 @@ impl App {
         else {
             return;
         };
-        let p = self.project.clone();
-        let t = self.playhead;
+        // the video's thumbnail: the whole project at its own playhead, also from inside a compound
+        let (p, t) = {
+            let (p, t, _) = self.root_view();
+            (p.into_owned(), t)
+        };
         let fonts = self.font_files();
         self.tasks
             .spawn(ctx, "tool", "Creating thumbnail …", move |_, _| {
@@ -650,12 +653,15 @@ impl App {
 
     /// New project with 3 s around each marker (audio and video of all tracks).
     pub fn tool_recap(&mut self) {
-        let src = self.project.clone();
+        // the whole project's markers, also from inside a compound
+        let src = self.root_view().0.into_owned();
         let mut ms = src.timeline.markers.clone();
         ms.sort_by_key(|m| m.at);
         let mut p = Project::new(format!("{} – Recap", src.name));
         p.settings = src.settings.clone();
         p.media = src.media.clone();
+        // compound clips bring their content along
+        p.sequences = src.sequences.clone();
         p.timeline.tracks = src
             .timeline
             .tracks

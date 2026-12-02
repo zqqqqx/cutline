@@ -186,6 +186,18 @@ pub enum EditOp {
         label: String,
         ops: Vec<EditOp>,
     },
+    /// Move clips into a new compound clip (own timeline, shown as a render) at the earliest one's
+    /// start: on the main track if one of them was there (with the magnet: if one there starts
+    /// first, else it would leave its time), otherwise on the lowest of their tracks.
+    CreateCompound {
+        clips: Vec<ClipId>,
+        name: String,
+    },
+    /// Put a compound clip's content back in the range it shows; its own speed, effects and look
+    /// go. Refused for reversed clips and speed curves.
+    DissolveCompound {
+        clip: ClipId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -237,6 +249,8 @@ impl EditOp {
             EditOp::SetClipTiming { .. } => "Clip timing",
             EditOp::RenameTrack { .. } => "Rename track",
             EditOp::RippleRange { .. } => "Remove range",
+            EditOp::CreateCompound { .. } => "Create compound clip",
+            EditOp::DissolveCompound { .. } => "Dissolve compound clip",
             EditOp::Batch { label, .. } if !label.is_empty() => label,
             EditOp::Batch { ops, .. } => match ops.first() {
                 Some(EditOp::RemoveClip { .. }) => "Delete clips",
@@ -326,7 +340,13 @@ impl EditOp {
                 }
                 Ok(OpOutput::None)
             }
+            EditOp::CreateCompound { clips, name } => create_compound(p, clips, name),
+            EditOp::DissolveCompound { clip } => dissolve_compound(p, clip),
             EditOp::RelinkMedia { media, path } => {
+                // a render's path comes only from its content (`refresh_compounds`)
+                if p.compound_of(media).is_some() {
+                    return Err(CoreError::InvalidValue);
+                }
                 let m = p
                     .media
                     .iter_mut()
@@ -592,6 +612,7 @@ impl EditOp {
                         return Err(CoreError::MediaNotFound(*media));
                     }
                 }
+                check_nesting(p, &clip)?;
                 let len = source_length(p, &clip);
                 let c = clip_mut(p, clip.id)?;
                 if c.kind() != clip.kind() {
@@ -1030,6 +1051,7 @@ fn add_clip(
             return Err(CoreError::MediaNotFound(*media));
         }
     }
+    check_nesting(p, &clip)?;
     let kind = clip.kind();
     let id = clip.id;
 
@@ -1108,6 +1130,262 @@ fn add_clip(
         ids.insert(id);
     }
     Ok(OpOutput::Clip(id))
+}
+
+/// Inside an open compound: a compound clip that contains one of the open levels would contain
+/// itself, and the levels plus its own nesting may not exceed MAX_NESTING.
+/// A sound-only compound renders sound only: it takes no picture.
+fn check_nesting(p: &Project, clip: &Clip) -> Result<()> {
+    let sound_only = p.open.last().and_then(|o| p.sequences.iter().find(|s| s.id == o.0)).and_then(|s| p.media(s.media)).is_some_and(|m| m.kind == MediaKind::Audio);
+    if sound_only && clip.kind() != TrackKind::Audio {
+        return Err(CoreError::SoundOnlyCompound);
+    }
+    let ClipContent::Media { media, .. } = &clip.content else { return Ok(()) };
+    if p.open.is_empty() || p.compound_of(*media).is_none() {
+        return Ok(());
+    }
+    let open: Vec<SequenceId> = p.open.iter().map(|o| o.0).collect();
+    if p.reaches(*media, &open) {
+        return Err(CoreError::CompoundCycle);
+    }
+    if p.open.len() + p.compound_depth(*media) > MAX_NESTING {
+        return Err(CoreError::CompoundTooDeep);
+    }
+    Ok(())
+}
+
+/// After leaving a compound: clips showing a compound that got shorter end with its content (like
+/// a shortened media file); clips of a compound that is now empty go, as if trimmed to nothing.
+/// A longer content leaves them as they are (trim to show more).
+pub(crate) fn clamp_to_compounds(p: &mut Project) {
+    let lens: std::collections::HashMap<MediaId, Time> = p.sequences.iter().filter_map(|s| Some((s.media, p.media(s.media)?.duration))).collect();
+    if lens.is_empty() {
+        return;
+    }
+    let fit = |c: &mut Clip| match c.content {
+        ClipContent::Media { media, .. } => match lens.get(&media) {
+            Some(len) if *len <= Time::ZERO => false,
+            Some(len) => {
+                clamp_to_source(c, Some(*len));
+                c.clamp_fades();
+                true
+            }
+            None => true,
+        },
+        _ => true,
+    };
+    let mut emptied = false;
+    for s in &mut p.sequences {
+        for t in &mut s.timeline.tracks {
+            let n = t.clips.len();
+            t.clips.retain_mut(fit);
+            emptied |= t.clips.len() != n;
+        }
+    }
+    for t in &mut p.timeline.tracks {
+        t.clips.retain_mut(fit);
+    }
+    for ti in 0..p.timeline.tracks.len() {
+        after_change(p, ti);
+    }
+    // a content that lost a clip changed: its render name (and its parents') follows
+    if emptied {
+        p.refresh_compounds();
+        clamp_to_compounds(p);
+    }
+}
+
+fn track_index(p: &Project, id: TrackId) -> usize {
+    p.timeline.tracks.iter().position(|t| t.id == id).expect("track kept")
+}
+
+fn create_compound(p: &mut Project, mut ids: Vec<ClipId>, name: String) -> Result<OpOutput> {
+    ids.sort();
+    ids.dedup();
+    let mut src = Vec::new();
+    for id in &ids {
+        let ti = clip_track_index(p, *id)?;
+        ensure_unlocked(&p.timeline.tracks[ti])?;
+        src.push(ti);
+    }
+    let Some(t0) = ids.iter().filter_map(|id| p.find_clip(*id)).map(|(_, c)| c.start).min() else {
+        return Err(CoreError::InvalidValue);
+    };
+    let inner_depth = p.deepest_compound(ids.iter().filter_map(|id| match &p.find_clip(*id)?.1.content {
+        ClipContent::Media { media, .. } => Some(*media),
+        _ => None,
+    }));
+    if p.open.len() + inner_depth + 1 > MAX_NESTING {
+        return Err(CoreError::CompoundTooDeep);
+    }
+    src.sort();
+    src.dedup();
+    let sel: std::collections::HashSet<ClipId> = ids.iter().copied().collect();
+    let mut inner = Timeline::default();
+    for &ti in &src {
+        let t = &mut p.timeline.tracks[ti];
+        // the track as it was (a caption track stays one), without its clips
+        let mut it = Track::new(t.kind);
+        (it.main, it.hidden, it.muted, it.volume_db, it.name, it.collapsed, it.height) = (t.main, t.hidden, t.muted, t.volume_db, t.name.clone(), t.collapsed, t.height);
+        for k in 0..t.clips.len() {
+            let next_in = t.clips.get(k + 1).map(|n| sel.contains(&n.id));
+            if !sel.contains(&t.clips[k].id) {
+                // a transition into the compound has no partner any more
+                if next_in == Some(true) {
+                    t.clips[k].transition_out = None;
+                }
+                continue;
+            }
+            let mut c = t.clips[k].clone();
+            // a transition out of the compound neither
+            if next_in != Some(true) {
+                c.transition_out = None;
+            }
+            c.start = c.start - t0;
+            it.clips.push(c);
+        }
+        inner.tracks.push(it);
+    }
+    if !inner.tracks.iter().any(|t| t.main) {
+        if let Some(t) = inner.tracks.iter_mut().find(|t| t.kind == TrackKind::Video) {
+            t.main = true;
+        }
+    }
+    let visual = inner.tracks.iter().any(|t| t.kind != TrackKind::Audio);
+    let src_ids: Vec<TrackId> = src.iter().map(|&ti| p.timeline.tracks[ti].id).collect();
+    let target = if visual {
+        // the magnet would pull the compound away from `t0` unless a main track clip starts there
+        let magnet = p.settings.main_track_magnet;
+        let keeps = |t: &Track| !magnet || t.clips.iter().any(|c| sel.contains(&c.id) && c.start == t0);
+        let main = src.iter().find(|&&ti| p.timeline.tracks[ti].main && keeps(&p.timeline.tracks[ti]));
+        let video = src.iter().find(|&&ti| p.timeline.tracks[ti].kind.accepts(TrackKind::Video) && !(p.timeline.tracks[ti].main && magnet));
+        match main.or(video) {
+            Some(&ti) => p.timeline.tracks[ti].id,
+            // only texts, effects …: a new video track where the lowest of them lay
+            None => {
+                let lo = src.iter().copied().find(|&ti| p.timeline.tracks[ti].kind != TrackKind::Audio).unwrap_or(src[0]);
+                match (EditOp::InsertTrack { index: lo, kind: TrackKind::Video }).apply(p)? {
+                    OpOutput::Track(t) => t,
+                    _ => unreachable!("InsertTrack returns its track"),
+                }
+            }
+        }
+    } else {
+        p.timeline.tracks[src[0]].id
+    };
+    for id in &src_ids {
+        let ti = track_index(p, *id);
+        p.timeline.tracks[ti].clips.retain(|c| !sel.contains(&c.id));
+        after_change(p, ti);
+    }
+    let media = MediaId::new();
+    p.sequences.push(Sequence { id: SequenceId::new(), name, media, timeline: inner, key: Default::default() });
+    p.refresh_compounds();
+    let m = p.media(media).expect("created by refresh_compounds");
+    let clip = Clip::new(ClipContent::Media { media, kind: m.kind }, t0, m.duration);
+    let out = add_clip(p, Some(target), clip, None, None)?;
+    for id in src_ids.iter().filter(|id| **id != target) {
+        if let Some(ti) = p.timeline.tracks.iter().position(|t| t.id == *id) {
+            prune_if_empty(p, ti);
+        }
+    }
+    Ok(out)
+}
+
+fn dissolve_compound(p: &mut Project, clip: ClipId) -> Result<OpOutput> {
+    let ti = clip_track_index(p, clip)?;
+    ensure_unlocked(&p.timeline.tracks[ti])?;
+    let c = p.find_clip(clip).expect("checked").1.clone();
+    let seq = match &c.content {
+        ClipContent::Media { media, .. } => p.compound_of(*media).cloned(),
+        _ => None,
+    }
+    .ok_or(CoreError::InvalidValue)?;
+    if c.fx.reverse || c.fx.speed_curve.is_some() {
+        return Err(CoreError::CannotDissolve);
+    }
+    // the range of the content the clip shows, at normal speed (the compound's own speed goes)
+    let (from, to) = (c.source_in, c.source_in + c.source_span());
+    let mut tmp = Project::new("");
+    tmp.settings.main_track_magnet = false;
+    tmp.timeline = seq.timeline.clone();
+    for k in 0..tmp.timeline.tracks.len() {
+        for at in [from, to] {
+            let hit = tmp.timeline.tracks[k].clips.iter().find(|c| c.start < at && at < c.end()).map(|c| c.id);
+            if let Some(clip) = hit {
+                EditOp::SplitClip { clip, at }.apply(&mut tmp)?;
+            }
+        }
+        let t = &mut tmp.timeline.tracks[k];
+        let inside = |c: &Clip| c.start >= from && c.end() <= to;
+        // a transition to a clip outside the range has no partner any more
+        let lone: Vec<ClipId> = t.clips.windows(2).filter(|w| inside(&w[0]) && !inside(&w[1])).map(|w| w[0].id).collect();
+        t.clips.retain(inside);
+        for k in t.clips.iter_mut() {
+            if lone.contains(&k.id) {
+                k.transition_out = None;
+            }
+            k.start = k.start - from + c.start;
+        }
+    }
+    let home = p.timeline.tracks[ti].id;
+    p.timeline.tracks[ti].clips.retain(|x| x.id != clip);
+    after_change(p, ti);
+    // the content stays while another clip still shows it
+    let used = p.timelines().flat_map(|tl| tl.tracks.iter().flat_map(|t| &t.clips)).any(|x| matches!(x.content, ClipContent::Media { media, .. } if media == seq.media));
+    if used {
+        // the clips come out a second time: their groups are their own, not shared with the other copy
+        let mut fresh = std::collections::HashMap::new();
+        for g in tmp.timeline.tracks.iter_mut().flat_map(|t| &mut t.clips).filter_map(|c| c.group.as_mut()) {
+            *g = *fresh.entry(*g).or_insert_with(|| uuid::Uuid::new_v4().as_u64_pair().0);
+        }
+    }
+    let (home_kind, home_name) = (p.timeline.tracks[ti].kind, p.timeline.tracks[ti].name.clone());
+    // the inner main track (else the first that fits and is named alike: a caption track stays one)
+    // takes the compound's place, the others go above it
+    let first = tmp.timeline.tracks.iter().position(|t| t.main).or_else(|| tmp.timeline.tracks.iter().position(|t| home_kind.accepts(t.kind) && t.name == home_name));
+    let mut above = ti;
+    let mut fresh = Vec::new();
+    for (k, t) in tmp.timeline.tracks.into_iter().enumerate() {
+        let mut clips = t.clips;
+        let tid = if Some(k) == first {
+            // what the inner track did to its clips, the clips now do themselves on the home track
+            for c in &mut clips {
+                if t.hidden {
+                    c.opacity = 0.0;
+                    c.keyframes.0.remove(&Prop::Opacity);
+                }
+                if t.muted {
+                    c.volume_db = -60.0;
+                    c.keyframes.0.remove(&Prop::Volume);
+                } else if t.volume_db != 0.0 {
+                    c.volume_db = (c.volume_db + t.volume_db).clamp(-60.0, 20.0);
+                }
+            }
+            home
+        } else {
+            above += 1;
+            let mut n = Track::new(t.kind);
+            (n.hidden, n.muted, n.volume_db, n.name, n.collapsed, n.height) = (t.hidden, t.muted, t.volume_db, t.name, t.collapsed, t.height);
+            let id = n.id;
+            p.timeline.tracks.insert(above.min(p.timeline.tracks.len()), n);
+            fresh.push(id);
+            id
+        };
+        for x in clips {
+            add_clip(p, Some(tid), x, None, None)?;
+        }
+    }
+    for id in fresh.iter().chain([&home]) {
+        if let Some(ti) = p.timeline.tracks.iter().position(|t| t.id == *id) {
+            prune_if_empty(p, ti);
+        }
+    }
+    if !used {
+        p.sequences.retain(|s| s.id != seq.id);
+        p.media.retain(|m| m.id != seq.media);
+    }
+    Ok(OpOutput::None)
 }
 
 fn insert_track_above(p: &mut Project, ti: usize, kind: TrackKind) -> usize {

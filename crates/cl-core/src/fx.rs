@@ -1393,10 +1393,10 @@ mod tests {
     #[test]
     fn format_9_project_loads_unchanged_and_saves_as_10() {
         use crate::model::{Project, PROJECT_SCHEMA_VERSION};
-        assert_eq!(PROJECT_SCHEMA_VERSION, 10);
+        assert!(PROJECT_SCHEMA_VERSION >= 10);
         let p = one_clip_project(ClipFx { blend: Blend::Screen, ..Default::default() });
         let s = p.to_json();
-        let v9 = s.replace("\"schema_version\": 10", "\"schema_version\": 9");
+        let v9 = s.replace(&format!("\"schema_version\": {PROJECT_SCHEMA_VERSION}"), "\"schema_version\": 9");
         assert_ne!(v9, s);
         let back = Project::from_json(&v9).unwrap();
         assert_eq!(back, p);

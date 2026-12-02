@@ -46,6 +46,14 @@ pub enum CoreError {
     NothingToUndo,
     #[error("Nothing to redo")]
     NothingToRedo,
+    #[error("Compound clips can be nested at most 8 levels deep")]
+    CompoundTooDeep,
+    #[error("A reversed compound clip or one with a speed curve cannot be dissolved")]
+    CannotDissolve,
+    #[error("A compound clip cannot contain itself")]
+    CompoundCycle,
+    #[error("A sound-only compound clip cannot show pictures")]
+    SoundOnlyCompound,
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;
