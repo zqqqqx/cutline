@@ -459,7 +459,7 @@ fn drive_parts(mut project: Project, label: &str, start: Time, secs: f64, parts:
             } else if n.prefetch.is_none() {
                 let (w, h) = decode_size(c, m, canvas, div as f32);
                 let src = still_src(c, m, n.layer.t_rel, fps);
-                let key = App::frame_key(n.id, c, src, w, h, n.layer.t_rel, false, fx_hash_of(c), fps);
+                let key = App::frame_key(n.id, c, m, src, w, h, n.layer.t_rel, false, fx_hash_of(c), fps);
                 if core.still(lid(n.id), key, t) {
                     run.stills_req += 1;
                     still_asked.insert(key, (t, src.as_secs_f64()));

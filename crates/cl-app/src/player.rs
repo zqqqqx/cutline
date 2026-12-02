@@ -591,7 +591,7 @@ pub(crate) fn fx_hash_of(c: &Clip) -> u64 {
 /// Stream of a layer: key and decode size
 pub(crate) fn stream_spec(id: ClipId, c: &Clip, m: &MediaRef, canvas_px: egui::Vec2, div: f32, fps: Rational, fxh: u64) -> (u64, u32, u32) {
     let (w, h) = decode_size(c, m, canvas_px, div);
-    (App::frame_key(id, c, Time::ZERO, w, h, Time::ZERO, false, fxh, fps), w, h)
+    (App::frame_key(id, c, m, Time::ZERO, w, h, Time::ZERO, false, fxh, fps), w, h)
 }
 
 /// Job to open the stream from timeline place `o.at` (source time and effect graph with it)
@@ -600,7 +600,7 @@ pub(crate) fn stream_spec(id: ClipId, c: &Clip, m: &MediaRef, canvas_px: egui::V
 pub(crate) fn stream_alias(c: &Clip, m: &MediaRef, (w, h): (u32, u32), fps: Rational, fxh: u64) -> u64 {
     let offset = ((c.source_in.0 as f64 - c.start.0 as f64 * c.speed.max(0.01) as f64) / 1000.0).round() as i64;
     let mut hs = std::collections::hash_map::DefaultHasher::new();
-    (m.id, offset, c.speed.to_bits(), fxh, w, h, fps.num, fps.den).hash(&mut hs);
+    (m.id, &m.path, offset, c.speed.to_bits(), fxh, w, h, fps.num, fps.den).hash(&mut hs);
     hs.finish() | 1
 }
 
@@ -1154,6 +1154,34 @@ mod shader_tests {
         assert_eq!(reverse_window(&c, &uhd, true, true, true, p), None, "above 1080p: single frames");
         let img = Clip { content: ClipContent::Media { media: m.id, kind: MediaKind::Image }, ..c };
         assert_eq!(reverse_window(&img, &m, true, true, true, p), None, "image");
+    }
+
+    /// Bug (0.27.0): after a compound's new render (and after undo) the preview showed the old
+    /// render's frame: the clip's timing stays, only its file changes. Relink and replace likewise.
+    #[test]
+    fn a_new_media_file_gives_new_frame_and_stream_keys() {
+        let m = MediaRef {
+            id: cl_core::MediaId::new(),
+            path: "render-a.mov".into(),
+            kind: MediaKind::Video,
+            duration: Time::from_secs_f64(3.0),
+            width: 64,
+            height: 36,
+            fps: Some(Rational::new(30, 1)),
+            has_audio: false,
+            audio_streams: 0,
+            video_codec: None,
+            audio_codec: None,
+            has_alpha: false,
+        };
+        let c = Clip::new(ClipContent::Media { media: m.id, kind: MediaKind::Video }, Time::ZERO, m.duration);
+        let fps = Rational::new(30, 1);
+        let key = |m: &MediaRef| App::frame_key(c.id, &c, m, Time::from_secs_f64(1.0), 64, 36, Time::from_secs_f64(1.0), false, fx_hash_of(&c), fps);
+        let renewed = MediaRef { path: "render-b.mov".into(), ..m.clone() };
+        assert_ne!(key(&m), key(&renewed), "same clip, same media id, other file");
+        assert_eq!(key(&m), key(&m.clone()), "same file keeps the key");
+        let alias = |m: &MediaRef| stream_alias(&c, m, (64, 36), fps, 0);
+        assert_ne!(alias(&m), alias(&renewed), "a running stream on the old file is not reused");
     }
 
     /// Preroll: Play takes the stream opened ahead only for exactly the same request
@@ -2702,6 +2730,7 @@ impl App {
     pub(crate) fn frame_key(
         id: ClipId,
         c: &Clip,
+        m: &MediaRef,
         src: Time,
         w: u32,
         h: u32,
@@ -2714,6 +2743,8 @@ impl App {
         (id, src, w, h, fps.num, fps.den, fx).hash(&mut hs);
         // timing is part of the key: moved/trimmed clips need a new stream
         (c.start, c.duration, c.source_in, c.speed.to_bits()).hash(&mut hs);
+        // the file too: a compound's new render, undo, relink and replace keep the clip's timing
+        m.path.hash(&mut hs);
         if animated_fx {
             t_rel.hash(&mut hs);
         }
@@ -2947,7 +2978,7 @@ impl App {
                     | "warm-leak"
             )
         });
-        let key = Self::frame_key(id, c, src, w, h, l.t_rel, animated_fx, fxh, fps);
+        let key = Self::frame_key(id, c, m, src, w, h, l.t_rel, animated_fx, fxh, fps);
         // missing file (background check): do not request at all, otherwise the job would stay open
         if !self.presence.get(&m.path) {
             return;

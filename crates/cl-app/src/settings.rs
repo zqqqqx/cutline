@@ -1019,7 +1019,7 @@ impl App {
                     self.compounds.size = Some((std::time::Instant::now(), paths::dir_size(cl_core::compound_dir())));
                 }
                 let renders = self.compounds.size.map(|c| c.1).unwrap_or(0);
-                theme::row(ui, "Compound clip renders", |ui| {
+                theme::row(ui, "Compounds", |ui| {
                     ui.label(RichText::new(crate::props::fmt_bytes(renders)).strong());
                     if ui.add(theme::secondary(format!("{}  Remove unused", icon::BROOM))).clicked() {
                         self.clear_unused_renders();
