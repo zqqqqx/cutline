@@ -251,6 +251,10 @@ impl App {
         let to = (to * fps).round() / fps;
         let min = l_start.as_secs_f64() + 1.0 / fps;
         let max = r_end.as_secs_f64() - 1.0 / fps;
+        // both clips together shorter than two frames: no room for the cut
+        if min > max {
+            return;
+        }
         let cut = Time::from_secs_f64(to.clamp(min, max));
         // Two trims: they keep reverse, speed and the source limits right
         let mut ops = vec![
@@ -571,6 +575,26 @@ mod tests {
             let (l, r) = (app.project.find_clip(ia).unwrap().1, app.project.find_clip(ib).unwrap().1);
             assert_eq!((l.end(), r.start, r.end()), (t(to), t(to), t(4.0)), "cut to {to}");
         }
+    }
+
+    /// Two clips shorter than two frames together: no room for the cut, nothing changes (before: a
+    /// clamp with crossed bounds panicked)
+    #[test]
+    fn roll_edit_between_tiny_clips_does_nothing() {
+        let mut app = crate::saving::tests::test_app();
+        let t = Time::from_secs_f64;
+        let mut p = cl_core::Project::new("R");
+        p.settings.fps = cl_core::Rational::new(60, 1);
+        let mut tr = cl_core::Track::new(cl_core::TrackKind::Text);
+        let text = || ClipContent::Text(cl_core::TextStyle::default());
+        let (a, b) = (Clip::new(text(), t(18.3), t(0.01)), Clip::new(text(), t(18.31), t(0.01)));
+        let (ia, ib) = (a.id, b.id);
+        tr.clips = vec![a, b];
+        p.timeline.tracks.push(tr);
+        app.set_doc(p);
+        let before = app.project.clone();
+        app.roll_edit(ia, ib, 18.31);
+        assert_eq!(app.project, before);
     }
 
     /// Roll next to a reversed clip: its end shows source 2 s and keeps it, only the head grows or

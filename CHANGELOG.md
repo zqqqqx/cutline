@@ -21,6 +21,18 @@
 
 **Behoben**
 
+## 0.28.1 – 2026-12-06
+
+### English
+
+**Fixed**
+- **Trimming very short clips.** Dragging the edge of a clip shorter than 0.05 seconds at the end or start of its video no longer crashes Cutline. Rolling the cut between two tiny clips no longer crashes either.
+
+### Deutsch
+
+**Behoben**
+- **Sehr kurze Clips trimmen.** Das Ziehen am Rand eines Clips unter 0,05 Sekunden am Ende oder Anfang seines Videos lässt Cutline nicht mehr abstürzen. Das gilt auch für das Verschieben des Schnitts zwischen zwei winzigen Clips.
+
 ## 0.28.0 – 2026-12-06
 
 ### English

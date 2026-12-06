@@ -422,9 +422,10 @@ fn trim_to(p: &Project, c: &Clip, edge: Edge, t: f64, snapped: bool, fps: Ration
         }
         _ => (0.0, f64::MAX),
     };
+    // a clip already shorter than the minimum (or past its source) only keeps its edge, the bounds never cross
     let to = match edge {
-        Edge::Start => t.clamp(min_s.max(0.0), ce - 0.05),
-        Edge::End => t.clamp(cs + 0.05, max_e),
+        Edge::Start => t.clamp(min_s.max(0.0).min(cs), (ce - 0.05).max(cs)),
+        Edge::End => t.clamp((cs + 0.05).min(ce), max_e.max(ce)),
     };
     let moved = (to - if edge == Edge::Start { cs } else { ce }).abs() > 1e-4;
     // held by a limit, the edge is no longer on the snap point
@@ -2433,7 +2434,9 @@ impl App {
                     if let (Some((_, l)), Some((_, r))) =
                         (self.project.find_clip(left), self.project.find_clip(right))
                     {
-                        let t = t.clamp(l.start.as_secs_f64() + 0.04, r.end().as_secs_f64() - 0.04);
+                        let lo = l.start.as_secs_f64() + 0.04;
+                        // two clips shorter than 0.08 s together: the bounds must not cross
+                        let t = t.clamp(lo, (r.end().as_secs_f64() - 0.04).max(lo));
                         ghost.insert(left, (l.start.as_secs_f64(), t, None));
                         ghost.insert(right, (t, r.end().as_secs_f64(), None));
                         painter.text(
@@ -6041,6 +6044,27 @@ mod tests {
             let c = p.find_clip(ids[0][0]).unwrap().1.clone();
             assert_eq!(trim_to(&p, &c, Edge::End, 2.51, false, fps), Some(s(2.51).snap_to_frame(fps)));
         }
+    }
+
+    /// Error report (0.27.1): dragging the end of a two-frame clip (60 fps) that uses the last 0.034 s
+    /// of its video panicked – min length (start + 0.05 s) lay past the source end, the clamp bounds
+    /// crossed (min 18.316667, max 18.300667). Same for the start of a short clip at the source start.
+    #[test]
+    fn trimming_a_clip_shorter_than_the_minimum_does_not_panic() {
+        let s = Time::from_secs_f64;
+        let fps = Rational::new(60, 1);
+        let cs = 1096.0 / 60.0;
+        let (mut p, ids) = lanes(fps, false, &[(TrackKind::Video, false, &[(cs, 2.0 / 60.0)])]);
+        p.media[0].duration = s(0.034);
+        let c = p.find_clip(ids[0][0]).unwrap().1.clone();
+        // outward: at most to the source end (on the grid that is the current end)
+        let out = trim_to(&p, &c, Edge::End, 18.4, false, fps);
+        assert!(out.is_none_or(|to| to <= s(cs + 0.034)), "{out:?}");
+        // inward: the clip is already below the minimum, the edge stays
+        assert_eq!(trim_to(&p, &c, Edge::End, 18.29, false, fps), None);
+        assert_eq!(trim_to(&p, &c, Edge::Start, cs + 0.01, false, fps), None);
+        // outward at the start: the source begins at the clip start, nothing to add
+        assert_eq!(trim_to(&p, &c, Edge::Start, cs - 1.0, false, fps), None);
     }
 
     /// Gap longer than the clip: it snaps to the nearer edge and stays on the target track. Gap one
