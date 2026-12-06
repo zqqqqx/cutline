@@ -53,13 +53,14 @@ const HOLD_SECS: f64 = 0.3;
 /// Speed while the play key is held
 const HOLD_RATE: f64 = 2.0;
 
-/// Play key (see `keymap`) during playback: a tap pauses on release, a hold plays at [`HOLD_RATE`]
-/// until release and does not pause. While stopped the press starts playback as before.
+/// Play key (see `keymap`) during playback: the press pauses at once; held on, playback continues
+/// from there at [`HOLD_RATE`] until release and does not end in a pause. While stopped the press
+/// starts playback as before.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum PlayHold {
     #[default]
     Idle,
-    /// pressed during playback at this time, tap or hold not decided yet
+    /// paused by a press during playback at this time, tap or hold not decided yet
     Down(f64),
     Fast,
 }
@@ -68,7 +69,7 @@ enum PlayHold {
 enum HoldDo {
     Nothing,
     Toggle,
-    /// fast playback on / back to the chosen speed
+    /// fast playback on (resuming a pause) / back to the chosen speed
     Speed(bool),
 }
 
@@ -78,11 +79,11 @@ fn play_hold(s: PlayHold, pressed: bool, released: bool, playing: bool, now: f64
     match s {
         // stopped, or press and release in one frame: toggle at once
         PlayHold::Idle if pressed && (!playing || released) => (PlayHold::Idle, HoldDo::Toggle),
-        PlayHold::Idle if pressed => (PlayHold::Down(now), HoldDo::Nothing),
+        // playing: pause at the press, a hold resumes fast
+        PlayHold::Idle if pressed => (PlayHold::Down(now), HoldDo::Toggle),
         PlayHold::Idle => (PlayHold::Idle, HoldDo::Nothing),
-        PlayHold::Down(_) if released => (PlayHold::Idle, HoldDo::Toggle),
-        // playback ended meanwhile (project end): the release must not start it again
-        PlayHold::Down(_) if !playing => (PlayHold::Idle, HoldDo::Nothing),
+        // a tap stays paused
+        PlayHold::Down(_) if released => (PlayHold::Idle, HoldDo::Nothing),
         PlayHold::Down(t) if now - t >= HOLD_SECS => (PlayHold::Fast, HoldDo::Speed(true)),
         PlayHold::Down(t) => (PlayHold::Down(t), HoldDo::Nothing),
         PlayHold::Fast if released || !playing => (PlayHold::Idle, HoldDo::Speed(false)),
@@ -705,6 +706,7 @@ impl App {
         crate::update::startup_cleanup();
         if app.settings.auto_update && std::env::var_os("CUTLINE_NO_UPDATE").is_none() {
             app.updater.check(&cc.egui_ctx);
+            app.updater.startup_popup = true;
         }
         app.note_started_version();
         crate::applog::startup(cc, &app.settings);
@@ -3075,7 +3077,7 @@ impl App {
     /// Esc closes the topmost open window (properties, exports, backups, relink).
     /// Runs before the shortcuts, otherwise „escape“ uses up the key there and only clears the selection.
     /// A dialog that evaluates Esc/Enter itself is open
-    fn dialog_open(&self) -> bool {
+    pub(crate) fn dialog_open(&self) -> bool {
         self.quick.open.is_some()
             || self.shorts.is_some()
             || self.thumb.is_some()
@@ -3120,7 +3122,13 @@ impl App {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         let ups = std::mem::take(&mut self.key_ups);
         let focused = ctx.input(|i| i.focused);
-        let pressed = self.shortcut_keys(ctx);
+        let mut pressed = self.shortcut_keys(ctx);
+        // voice-over window open or recording (also hidden with R): the play key is its record/stop button
+        let vo = &self.voiceover;
+        if pressed.is_some() && (vo.open || vo.recorder.is_some() || vo.countdown_until.is_some()) {
+            self.voiceover_button();
+            pressed = None;
+        }
         let key = pressed.or(self.play_hold_key);
         let released = !focused || key.is_some_and(|k| ups.contains(&k));
         let now = self.core_now();
@@ -3131,6 +3139,10 @@ impl App {
             HoldDo::Nothing => {}
             HoldDo::Toggle => self.toggle_play(),
             HoldDo::Speed(on) => {
+                if on && !self.core.playing() {
+                    // continue from the pause of the press (cheap resume path)
+                    self.toggle_play();
+                }
                 self.core.set_rate(if on { HOLD_RATE } else { self.core.speed() }, now);
                 self.run_core();
             }
@@ -4706,28 +4718,33 @@ mod frame_rate_tests {
         assert_eq!(key_focus(false, true, true), KeyFocus::Release, "button + space: play");
     }
 
-    /// Play key: a tap toggles as before, a hold during playback plays fast and does not pause.
+    /// Play key: the press toggles at once, a hold during playback resumes fast and does not pause.
     #[test]
     fn play_key_tap_toggles_and_hold_plays_fast() {
         use {HoldDo::*, PlayHold::*};
         // stopped: the press starts at once; the later release and key repeats do nothing
         assert_eq!(play_hold(Idle, true, false, false, 0.0), (Idle, Toggle));
         assert_eq!(play_hold(Idle, false, true, true, 0.1), (Idle, Nothing));
-        // playing, tap: pause on release (also when press and release fall into one frame)
-        assert_eq!(play_hold(Idle, true, false, true, 1.0), (Down(1.0), Nothing));
-        assert_eq!(play_hold(Down(1.0), false, false, true, 1.1), (Down(1.0), Nothing));
-        assert_eq!(play_hold(Down(1.0), false, true, true, 1.2), (Idle, Toggle));
+        // playing, tap: the press pauses (also when press and release fall into one frame), the release keeps the pause
         assert_eq!(play_hold(Idle, true, true, true, 1.0), (Idle, Toggle));
-        // playing, hold: fast from HOLD_SECS on, normal again on release, never a pause
-        assert_eq!(play_hold(Down(1.0), false, false, true, 1.0 + HOLD_SECS), (Fast, Speed(true)));
+        assert_eq!(play_hold(Down(1.0), false, false, false, 1.1), (Down(1.0), Nothing));
+        assert_eq!(play_hold(Down(1.0), false, true, false, 1.2), (Idle, Nothing));
+        // playing, hold: from HOLD_SECS on fast from the paused place, normal again on release, never a pause
+        assert_eq!(play_hold(Down(1.0), false, false, false, 1.0 + HOLD_SECS), (Fast, Speed(true)));
         assert_eq!(play_hold(Fast, false, false, true, 5.0), (Fast, Nothing));
         assert_eq!(play_hold(Fast, false, true, true, 6.0), (Idle, Speed(false)));
         // playback ends while the key is down: nothing starts again on release
-        assert_eq!(play_hold(Down(1.0), false, false, false, 1.1), (Idle, Nothing));
         assert_eq!(play_hold(Fast, false, false, false, 6.0), (Idle, Speed(false)));
+        assert_eq!(play_hold(Idle, false, true, false, 6.1), (Idle, Nothing));
         assert_eq!(key_focus(false, true, false), KeyFocus::Keep, "slider + arrow, Tab: stays");
         assert_eq!(key_focus(true, true, true), KeyFocus::Keep, "text field + space: text");
         assert_eq!(key_focus(true, true, false), KeyFocus::Keep, "text field + arrow");
+    }
+
+    /// Bug: the pause came only with the release of the play key and felt late. The press pauses.
+    #[test]
+    fn play_key_press_pauses_at_once() {
+        assert_eq!(play_hold(PlayHold::Idle, true, false, true, 1.0), (PlayHold::Down(1.0), HoldDo::Toggle));
     }
 
     #[test]
@@ -4896,6 +4913,28 @@ fn key_releases_wait_for_the_shortcuts() {
     let _ = ctx.run(raw, |ctx| app.shortcuts(ctx));
     assert_eq!((app.play_hold, app.play_hold_key), (PlayHold::Idle, None), "the hold ends");
     assert!(app.key_ups.is_empty());
+}
+
+/// User wish: with the voice-over window open the play key works its record button (here with the
+/// countdown, so no microphone is opened): first press starts the countdown, second cancels it.
+#[test]
+fn play_key_works_the_voiceover_button() {
+    let mut app = crate::saving::tests::test_app();
+    app.set_doc(Project::new("Voice"));
+    let ctx = egui::Context::default();
+    let space = egui::Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    let frame = |app: &mut App, events: Vec<egui::Event>| {
+        let mut raw = egui::RawInput { events, ..Default::default() };
+        eframe::App::raw_input_hook(app, &ctx, &mut raw);
+        let _ = ctx.run(raw, |ctx| app.shortcuts(ctx));
+    };
+    (app.voiceover.open, app.voiceover.countdown) = (true, true);
+    frame(&mut app, vec![space.clone()]);
+    assert!(app.voiceover.countdown_until.is_some(), "starts like the button");
+    assert!(!app.core.playing() && app.play_hold == PlayHold::Idle, "no playback");
+    frame(&mut app, vec![space]);
+    assert!(app.voiceover.countdown_until.is_none(), "second press cancels");
+    assert!(!app.core.playing());
 }
 
 /// Command search in the flow of a frame: Ctrl+K opens, the field has the focus, the space bar types

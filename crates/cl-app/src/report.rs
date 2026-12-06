@@ -380,6 +380,35 @@ pub fn envelope_with(ev: &Value, files: &[Attachment]) -> Vec<u8> {
     out
 }
 
+/// Random id of this installation, made when the first report is sent and kept in the data folder:
+/// reports from the same computer land under one user in Sentry. It is no name and is derived from
+/// nothing on the machine; deleting the file gives a new one.
+fn client_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| client_id_in(&crate::paths::data_dir()))
+}
+
+fn client_id_in(dir: &std::path::Path) -> String {
+    let file = dir.join("client-id");
+    let known = std::fs::read_to_string(&file).unwrap_or_default();
+    let known = known.trim();
+    if known.len() == 32 && known.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return known.to_string();
+    }
+    let id = event_id();
+    // not saved (read-only folder): the id only holds for this run
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| crate::paths::write_atomic(&file, &id)) {
+        log::warn!(target: "report", "client id not saved: {e}");
+    }
+    id
+}
+
+/// The event with the installation's id as its user (Sentry groups reports per user by it)
+fn from_client(mut ev: Value, client: &str) -> Value {
+    ev["user"] = json!({ "id": client });
+    ev
+}
+
 fn event_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let part = || {
@@ -396,7 +425,7 @@ fn now_secs() -> f64 {
 
 fn send_report(dsn: &Dsn, r: &Report, who: &Who) -> bool {
     // the reason goes to the log (a DNS blocker is a common one); a warning, so it is not reported itself
-    post(dsn, &envelope(&event(r, who, &event_id(), now_secs()))).map_err(|e| log::warn!(target: "report", "not sent: {e}")).is_ok()
+    post(dsn, &envelope(&from_client(event(r, who, &event_id(), now_secs()), client_id()))).map_err(|e| log::warn!(target: "report", "not sent: {e}")).is_ok()
 }
 
 // ---------- automatic reports ----------
@@ -649,7 +678,7 @@ fn shot_file(img: &egui::ColorImage) -> Option<Attachment> {
 /// The user's own words as an event (level info) with the files they chose to attach
 pub fn feedback(dsn: &Dsn, text: &str, files: &[Attachment], who: &Who) -> bool {
     let r = Report::error("feedback", text).with_current(FEEDBACK);
-    let ev = event(&r, who, &event_id(), now_secs());
+    let ev = from_client(event(&r, who, &event_id(), now_secs()), client_id());
     post_within(dsn, &envelope_with(&ev, files), TIMEOUT_FILES).map_err(|e| log::warn!(target: "report", "not sent: {e}")).is_ok()
 }
 
@@ -861,6 +890,24 @@ mod tests {
         assert_eq!(ev["extra"]["ffmpeg"], "8.0-full_build-www.gyan.dev");
         assert!(ev.get("user").is_none() && ev.get("server_name").is_none());
         assert_clean(&envelope(&ev));
+    }
+
+    /// Reports of one installation carry the same random id as their user, across restarts;
+    /// a damaged file gets a new one, and the id is all the user entry holds
+    #[test]
+    fn client_id_is_random_stable_and_the_only_user_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("data");
+        let id = client_id_in(&home);
+        assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()), "{id}");
+        assert_eq!(client_id_in(&home), id, "same id on the next start");
+        assert_eq!(std::fs::read_to_string(home.join("client-id")).unwrap(), id);
+        assert_ne!(client_id_in(&dir.path().join("other")), id, "another installation, another id");
+        std::fs::write(home.join("client-id"), "max mustermann").unwrap();
+        let fresh = client_id_in(&home);
+        assert!(fresh != id && fresh.len() == 32 && !fresh.contains("max"));
+        let ev = from_client(json!({ "event_id": "x" }), &id);
+        assert_eq!(ev["user"], json!({ "id": id }));
     }
 
     #[test]

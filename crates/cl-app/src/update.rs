@@ -42,6 +42,8 @@ pub struct Updater {
     pub view: Option<View>,
     /// Offered once in the title bar after an update
     pub news: Vec<Notes>,
+    /// The start-up check runs or its result was not looked at yet (see [`Updater::take_startup_popup`])
+    pub startup_popup: bool,
 }
 
 impl Default for Updater {
@@ -52,6 +54,7 @@ impl Default for Updater {
             checked: Default::default(),
             view: None,
             news: Vec::new(),
+            startup_popup: false,
         }
     }
 }
@@ -263,6 +266,26 @@ impl Updater {
             _ => Vec::new(),
         };
         self.view = Some(View::Update(notes));
+    }
+
+    /// Open the update window by itself? Once, when the start-up check found a version that is not
+    /// skipped and the setting `on` allows it. Waits while `busy` (onboarding, export, another window);
+    /// any other result of the check ends it.
+    pub fn take_startup_popup(&mut self, on: bool, skipped: Option<&str>, busy: bool) -> bool {
+        if !self.startup_popup || busy {
+            return false;
+        }
+        match self.get() {
+            UpdateState::Idle | UpdateState::Checking => false,
+            UpdateState::Available(rel) => {
+                self.startup_popup = false;
+                on && skipped != Some(rel.version.to_string().as_str())
+            }
+            _ => {
+                self.startup_popup = false;
+                false
+            }
+        }
     }
 }
 
@@ -498,6 +521,10 @@ impl App {
 
     /// „Update available“ or „What's new“ window (above everything, also above the settings)
     pub fn update_dialog(&mut self, ctx: &egui::Context) {
+        let busy = self.onboard.is_some() || self.tour.is_some() || self.export.is_open() || self.settings_open || self.dialog_open();
+        if self.updater.take_startup_popup(self.settings.update_popup, self.settings.skipped_version.as_deref(), busy) {
+            self.updater.open_update();
+        }
         let Some(view) = self.updater.view.take() else { return };
         let state = self.updater.get();
         let mut close = false;
@@ -615,6 +642,11 @@ impl App {
                 });
             }
             UpdateState::Available(rel) => {
+                let mut off = !self.settings.update_popup;
+                if widgets::check(ui, &mut off, crate::tr("Don't show again")).changed() {
+                    self.settings.update_popup = !off;
+                    self.settings.save();
+                }
                 crate::dialog::footer(ui, |ui| {
                     let main = ui
                         .add_enabled(can_install(), theme::primary(format!("{}  Update now", icon::DOWNLOAD_SIMPLE)))
@@ -683,6 +715,9 @@ impl App {
         ) {
             self.settings.save();
         }
+        if widgets::toggle_row(ui, "Show new versions in a window", &mut self.settings.update_popup) {
+            self.settings.save();
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| match &state {
             UpdateState::Available(_) | UpdateState::Downloading(..) => {
@@ -702,6 +737,7 @@ impl App {
                     .clicked()
                 {
                     self.settings.skipped_version = None;
+                    self.updater.startup_popup = false;
                     self.updater.check(ui.ctx());
                 }
             }
@@ -761,6 +797,37 @@ mod tests {
         assert!(!all.is_empty());
         assert!(all.iter().all(|n| n.version.is_some_and(|v| v <= own_version())));
         assert!(all.windows(2).all(|w| w[0].version > w[1].version));
+    }
+
+    /// User wish: the start-up check opens the update window once by itself – not with the setting
+    /// off, not for a skipped version, not after a manual check, not while something is in the way.
+    #[test]
+    fn startup_check_opens_the_update_window_once() {
+        let set = |u: &Updater, s: UpdateState| *u.state.lock().unwrap() = s;
+        let mut rel = fake_release();
+        rel.version = Version(9, 0, 0);
+        let mut u = Updater { startup_popup: true, ..Default::default() };
+        set(&u, UpdateState::Checking);
+        assert!(!u.take_startup_popup(true, None, false), "still checking");
+        set(&u, UpdateState::Available(Box::new(rel.clone())));
+        assert!(!u.take_startup_popup(true, None, true), "waits while busy");
+        assert!(u.take_startup_popup(true, None, false), "opens");
+        assert!(!u.take_startup_popup(true, None, false), "only once");
+        let mut off = Updater { startup_popup: true, ..Default::default() };
+        set(&off, UpdateState::Available(Box::new(rel.clone())));
+        assert!(!off.take_startup_popup(false, None, false), "setting off");
+        assert!(!off.take_startup_popup(true, None, false), "… and done for this start");
+        let mut skipped = Updater { startup_popup: true, ..Default::default() };
+        set(&skipped, UpdateState::Available(Box::new(rel.clone())));
+        assert!(!skipped.take_startup_popup(true, Some("9.0.0"), false), "skipped version");
+        // manual check: no start-up check pending
+        let mut manual = Updater::default();
+        set(&manual, UpdateState::Available(Box::new(rel)));
+        assert!(!manual.take_startup_popup(true, None, false));
+        // up to date first: a later find does not open by itself
+        let mut up = Updater { startup_popup: true, ..Default::default() };
+        set(&up, UpdateState::UpToDate);
+        assert!(!up.take_startup_popup(true, None, false) && !up.startup_popup);
     }
 
     /// With `changes.json`, „What's new“ comes from it (also older skipped versions),

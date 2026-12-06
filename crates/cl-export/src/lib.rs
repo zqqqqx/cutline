@@ -678,7 +678,7 @@ fn build_single(p: &Project, s: &ExportSettings, fonts: FontResolver, out: &Path
     if !chapters.is_empty() {
         args.extend(["-map_chapters".into(), ctx.n_input.to_string()]);
     }
-    args.extend(codec_args(s));
+    args.extend(codec_args_for(s, dur));
     args.extend(["-t".into(), f(dur.as_secs_f64())]);
     let part = part_path(out);
     args.push(part.to_string_lossy().into_owned());
@@ -998,7 +998,7 @@ fn build_sections(
         args.extend(["-map_chapters".into(), n.to_string()]);
     }
     if gif || lossless {
-        args.extend(codec_args(s));
+        args.extend(codec_args_for(s, dur));
     } else {
         if video {
             args.extend(["-c:v".into(), "copy".into()]);
@@ -1007,7 +1007,7 @@ fn build_sections(
             }
         }
         args.extend(if video { audio_args(s) } else { codec_args(s) });
-        if matches!(s.format, Format::Mp4 | Format::Mov) {
+        if matches!(s.format, Format::Mp4 | Format::Mov) && faststart(s, dur) {
             args.extend(["-movflags".into(), "+faststart".into()]);
         }
     }
@@ -1308,6 +1308,62 @@ fn codec_args(s: &ExportSettings) -> Vec<String> {
     a.extend(audio_args(s));
     if matches!(s.format, Format::Mp4 | Format::Mov) {
         a.extend(v(&["-movflags", "+faststart"]));
+    }
+    a
+}
+
+/// Estimate the file size; `true` = from a fixed target bitrate (video + sound) × duration.
+/// With constant quality (CRF) roughly from pixels × frame rate, calibrated to
+/// 1080p30 „Recommended“ ≈ 23 Mbit/s (what libx264 actually delivers with CRF 20);
+/// each +6 CRF about half the size (smaller = CRF 26, higher = CRF 16). Other codecs relative
+/// to it (VP9/AV1 with their CRF values about 0.3, HEVC 0.5), ProRes fixed ≈ 220 Mbit/s (HQ),
+/// GIF from area × frames (palette with dithering, for film material ≈ 0.6 bytes per pixel).
+pub fn estimate_mb(s: &ExportSettings, d: Time) -> (f64, bool) {
+    let secs = s.range.map_or(d.as_secs_f64(), |(a, b)| (b.as_secs_f64() - a.as_secs_f64()).max(0.0));
+    let (w, h) = s.output_size();
+    let px = (w * h) as f64 / (1920.0 * 1080.0);
+    if s.format == Format::Gif {
+        let frames = s.fps.as_f64().min(GIF_FPS as f64) * secs;
+        return (px * 1920.0 * 1080.0 * frames * 0.6 / 1e6, false);
+    }
+    let fps = s.fps.as_f64() / 30.0;
+    let kbps = match (s.codec, s.quality) {
+        (Codec::ProRes, _) => px * fps * if s.alpha() { 330_000.0 } else { 220_000.0 },
+        (_, Quality::Bitrate(k)) => k as f64,
+        (c, q) => {
+            let codec = match c {
+                Codec::Vp9 | Codec::Av1 => 0.3,
+                Codec::Hevc => 0.5,
+                _ => 1.0,
+            };
+            px * 23_000.0 * fps * codec * match q {
+                Quality::Lower => 0.5,
+                Quality::Higher => 2f64.powf(4.0 / 6.0),
+                _ => 1.0,
+            }
+        }
+    };
+    let exact = matches!(s.quality, Quality::Bitrate(_)) && s.codec != Codec::ProRes;
+    ((kbps + s.audio_bitrate() as f64) * secs / 8.0 / 1000.0, exact)
+}
+
+/// Above this expected size (MB) MP4/MOV are written without `+faststart`: moving the index to the
+/// front rewrites the whole file after encoding, without progress (measured on an SSD: about half a
+/// minute for 12 GB, minutes on a hard disk). Large files are not streamed from a web page anyway.
+const FASTSTART_MAX_MB: f64 = 4000.0;
+
+/// Keep `+faststart` for an export of `dur` with the expected size from [`estimate_mb`].
+fn faststart(s: &ExportSettings, dur: Time) -> bool {
+    estimate_mb(s, dur).0 <= FASTSTART_MAX_MB
+}
+
+/// `codec_args` for an export of `dur`: without `+faststart` for large files (see [`faststart`]).
+fn codec_args_for(s: &ExportSettings, dur: Time) -> Vec<String> {
+    let mut a = codec_args(s);
+    if !faststart(s, dur) {
+        if let Some(i) = a.iter().position(|x| x == "-movflags") {
+            a.drain(i..i + 2);
+        }
     }
     a
 }
@@ -4779,6 +4835,25 @@ mod tests {
         assert_eq!(s(Format::Mov, Codec::ProRes, Quality::Recommended, true, false), format!("-c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le {r} -c:a pcm_s16le -movflags +faststart"));
         assert_eq!(s(Format::Gif, Codec::H264, Quality::Recommended, true, false), "-loop 0");
         assert_eq!(s(Format::M4a, Codec::H264, Quality::Recommended, true, false), "-c:a aac -b:a 256k");
+    }
+
+    /// The reported export (26 min, 1440p60, 60 Mbit/s, about 11.7 GB) is written without
+    /// `+faststart` (no rewrite of the whole file after the bar is full); small ones keep it.
+    #[test]
+    fn faststart_only_below_the_size_limit() {
+        let mut s = ExportSettings::from_project(&Project::new("C"));
+        (s.width, s.height, s.fps, s.quality) = (2560, 1440, Rational::new(60, 1), Quality::Bitrate(60_000));
+        let has = |s: &ExportSettings, mins: f64| codec_args_for(s, Time::from_secs_f64(mins * 60.0)).iter().any(|a| a == "+faststart");
+        assert!(!has(&s, 26.0));
+        assert!(has(&s, 8.0), "about 3.6 GB keeps it");
+        let a = codec_args_for(&s, Time::from_secs_f64(26.0 * 60.0)).join(" ");
+        assert!(a.ends_with("-c:a aac -b:a 256k"), "{a}");
+        // constant quality: by the estimate (1080p30 Recommended ≈ 23 Mbit/s)
+        let mut c = ExportSettings::from_project(&Project::new("C"));
+        (c.width, c.height, c.fps) = (1920, 1080, Rational::new(30, 1));
+        assert!(has(&c, 10.0) && !has(&c, 30.0));
+        // small exports: exactly the arguments as before
+        assert_eq!(codec_args_for(&c, Time::from_secs_f64(60.0)), codec_args(&c));
     }
 
     /// Small project: one pass with exactly the call of `build_single` (no sections).

@@ -507,6 +507,7 @@ New version available	Neue Version verfügbar
 Restart ({})	Neu starten ({})
 Update installed. Restart Cutline	Update ist installiert. Cutline neu starten
 Check for updates on startup	Beim Start automatisch nach Updates suchen
+Show new versions in a window	Neue Versionen in einem Fenster zeigen
 Not checked yet	Noch nicht gesucht
 Checking for updates …	Suche nach Updates …
 Cutline is up to date	Cutline ist aktuell
@@ -1319,6 +1320,7 @@ Media on the right	Medien rechts
 Long timeline	Lange Zeitleiste
 Click to play · double-click, + or drag to add	Klick spielt ab · Doppelklick, + oder Ziehen fügt ein
 Exporting …	Exportiere …
+Finishing file …	Datei wird fertiggestellt …
 about {}:{} left	noch ca. {}:{}
 Done in {} s	Fertig in {} s
 Captions ({})	Untertitel ({})

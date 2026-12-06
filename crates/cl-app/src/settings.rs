@@ -63,6 +63,8 @@ pub struct AppSettings {
     pub recent: Vec<PathBuf>,
     /// Check GitHub for updates at startup
     pub auto_update: bool,
+    /// Open the update window by itself when the start-up check finds a new version
+    pub update_popup: bool,
     /// Version skipped by the user
     pub skipped_version: Option<String>,
     /// Last started version (for „What's new“ after an update)
@@ -157,6 +159,7 @@ impl Default for AppSettings {
             mcp_read_only: false,
             recent: Vec::new(),
             auto_update: true,
+            update_popup: true,
             skipped_version: None,
             last_version: None,
             plugin_states: Default::default(),
@@ -1322,6 +1325,17 @@ mod tests {
         assert!(on.send_reports);
     }
 
+    /// The update popup is on for old files and new settings; switched off it stays off
+    #[test]
+    fn update_popup_loads_on_and_round_trips() {
+        let old: AppSettings = serde_json::from_str(r#"{"auto_update":true}"#).unwrap();
+        assert!(old.update_popup && AppSettings::default().update_popup);
+        let mut s = AppSettings::default();
+        s.update_popup = false;
+        let back: AppSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(!back.update_popup);
+    }
+
     #[test]
     fn hidden_packs_load_from_old_files_and_round_trip() {
         let old: AppSettings = serde_json::from_str(r#"{"plugin_states":{"p":true}}"#).unwrap();
@@ -1391,6 +1405,7 @@ mod tests {
             s.mcp_port = 9000;
             s.shortcuts.insert("undo".into(), "Q".into());
             s.auto_update = false;
+            s.update_popup = false;
             s.plugin_states.insert("p".into(), true);
             s.import_capcut = false;
             s
@@ -1413,7 +1428,7 @@ mod tests {
         // everything changed can be reset via some section – except what stays on purpose
         let keep = [
             "lang", "recent", "projects_dir", "onboarding_done", "lib_downloads", "proxy_h", "mcp_enabled",
-            "mcp_port", "auto_update", "plugin_states", "import_capcut",
+            "mcp_port", "auto_update", "update_popup", "plugin_states", "import_capcut",
         ];
         for (k, v) in base.as_object().unwrap() {
             if *v != def[k] {

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cl_core::{Project, Time};
-use cl_export::{Codec, Encoder, ExportSettings, Format, Quality};
+use cl_export::{estimate_mb, Codec, Encoder, ExportSettings, Format, Quality};
 use eframe::egui::{self, vec2, Color32, Rect, RichText};
 
 use crate::theme::{self, icon};
@@ -212,6 +212,8 @@ impl Queued {
 
 struct Running {
     progress: Arc<Mutex<f32>>,
+    /// the running part is encoded, FFmpeg still writes the end of the file (see [`is_finishing`])
+    finishing: Arc<AtomicBool>,
     /// running part (from 0) and finished parts
     part: Arc<std::sync::atomic::AtomicUsize>,
     finished: Arc<Mutex<Vec<usize>>>,
@@ -232,6 +234,8 @@ impl Running {
     /// Build and run the job in the background; reads only the snapshot, never the open project.
     fn start(ctx: &egui::Context, src: Queued) -> Self {
         let progress = Arc::new(Mutex::new(0.0));
+        let finishing = Arc::new(AtomicBool::new(false));
+        let fz = finishing.clone();
         let job_info = Arc::new(Mutex::new(None));
         let result = Arc::new(Mutex::new(None));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -286,6 +290,7 @@ impl Running {
                     }
                 }
                 pi.store(i, Ordering::Relaxed);
+                fz.store(false, Ordering::Relaxed);
                 let s = ExportSettings { range: *range, ..s2.clone() };
                 let w = (len(range) / total) as f32;
                 let r = cl_export::build(&p, &s, &resolver, out).and_then(|job| {
@@ -296,6 +301,7 @@ impl Running {
                     c2.request_repaint();
                     let r = cl_export::run(&job, cc.clone(), |x| {
                         *pr.lock().unwrap() = at + x * w;
+                        fz.store(is_finishing(x), Ordering::Relaxed);
                         c2.request_repaint();
                     });
                     // a cancel is the user's choice, not a fault (an error line would go out as an error report)
@@ -322,7 +328,7 @@ impl Running {
             *rs.lock().unwrap() = Some(first_err.map_or(Ok(()), Err));
             c2.request_repaint();
         });
-        Running { progress, part, finished, job: job_info, result, cancel, compounds, started: Instant::now(), src, live: Live::default() }
+        Running { progress, finishing, part, finished, job: job_info, result, cancel, compounds, started: Instant::now(), src, live: Live::default() }
     }
 
     /// Group: running part and number of parts (from 1)
@@ -1425,7 +1431,9 @@ impl ExportDialog {
                         Some(m) => {
                             // parts: progress over all, the measuring run per part is not shown separately
                             let part = r.part_of();
-                            export_progress(ui, prog, r.started.elapsed().as_secs_f32(), m && prog < cl_export::MEASURE_SHARE && part.is_none(), part, self.queue.len())
+                            let measuring = m && prog < cl_export::MEASURE_SHARE && part.is_none();
+                            let what = progress_text(measuring, r.finishing.load(Ordering::Relaxed), part);
+                            export_progress(ui, prog, r.started.elapsed().as_secs_f32(), what, self.queue.len())
                         }
                         None => {
                             ui.horizontal(|ui| {
@@ -1790,14 +1798,37 @@ fn sidecars(p: &Project, s: &ExportSettings, subs: bool, out: &Path) -> Vec<(Pat
     v
 }
 
-/// Progress during export: text with percent and remaining time, the progress line below.
-fn export_progress(ui: &mut egui::Ui, prog: f32, elapsed: f32, measuring: bool, part: Option<(usize, usize)>, waiting: usize) {
+/// Part-local progress `x` from which the picture counts as encoded: what follows is FFmpeg
+/// writing the end of the file (with `+faststart` the whole file once more), without progress reports.
+fn is_finishing(x: f32) -> bool {
+    x >= 0.995
+}
+
+/// What the export is doing (`None`: while finishing the file, no remaining time).
+fn progress_text(measuring: bool, finishing: bool, part: Option<(usize, usize)>) -> Option<String> {
+    match part {
+        _ if measuring => Some("Measuring loudness …".into()),
+        _ if finishing => None,
+        Some((i, n)) => Some(format!("Exporting part {i} of {n} …")),
+        None => Some("Exporting …".into()),
+    }
+}
+
+/// Progress during export: text with percent and remaining time, the progress line below;
+/// `what` = `None`: the file is being finished (busy line, no percent).
+fn export_progress(ui: &mut egui::Ui, prog: f32, elapsed: f32, what: Option<String>, waiting: usize) {
+    let Some(what) = what else {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(crate::tr("Finishing file …")).color(theme::TEXT()));
+            waiting_count(ui, waiting);
+        });
+        ui.add_space(4.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), egui::Sense::hover());
+        crate::widgets::busy_line(ui.painter(), rect);
+        ui.ctx().request_repaint();
+        return;
+    };
     ui.horizontal(|ui| {
-        let what = match part {
-            _ if measuring => "Measuring loudness …".to_string(),
-            Some((i, n)) => format!("Exporting part {i} of {n} …"),
-            None => "Exporting …".into(),
-        };
         ui.label(RichText::new(crate::tr(what)).color(theme::TEXT()));
         waiting_count(ui, waiting);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1872,40 +1903,6 @@ fn loudness_row(ui: &mut egui::Ui, l: &mut Option<f32>) {
     });
 }
 
-/// Estimate the file size; `true` = from a fixed target bitrate (video + sound) × duration.
-/// With constant quality (CRF) roughly from pixels × frame rate, calibrated to
-/// 1080p30 „Recommended“ ≈ 23 Mbit/s (what libx264 actually delivers with CRF 20);
-/// each +6 CRF about half the size (smaller = CRF 26, higher = CRF 16). Other codecs relative
-/// to it (VP9/AV1 with their CRF values about 0.3, HEVC 0.5), ProRes fixed ≈ 220 Mbit/s (HQ),
-/// GIF from area × frames (palette with dithering, for film material ≈ 0.6 bytes per pixel).
-fn estimate_mb(s: &ExportSettings, d: Time) -> (f64, bool) {
-    let secs = s.range.map_or(d.as_secs_f64(), |(a, b)| (b.as_secs_f64() - a.as_secs_f64()).max(0.0));
-    let (w, h) = s.output_size();
-    let px = (w * h) as f64 / (1920.0 * 1080.0);
-    if s.format == Format::Gif {
-        let frames = s.fps.as_f64().min(cl_export::GIF_FPS as f64) * secs;
-        return (px * 1920.0 * 1080.0 * frames * 0.6 / 1e6, false);
-    }
-    let fps = s.fps.as_f64() / 30.0;
-    let kbps = match (s.codec, s.quality) {
-        (Codec::ProRes, _) => px * fps * if s.alpha() { 330_000.0 } else { 220_000.0 },
-        (_, Quality::Bitrate(k)) => k as f64,
-        (c, q) => {
-            let codec = match c {
-                Codec::Vp9 | Codec::Av1 => 0.3,
-                Codec::Hevc => 0.5,
-                _ => 1.0,
-            };
-            px * 23_000.0 * fps * codec * match q {
-                Quality::Lower => 0.5,
-                Quality::Higher => 2f64.powf(4.0 / 6.0),
-                _ => 1.0,
-            }
-        }
-    };
-    let exact = matches!(s.quality, Quality::Bitrate(_)) && s.codec != Codec::ProRes;
-    ((kbps + s.audio_bitrate() as f64) * secs / 8.0 / 1000.0, exact)
-}
 
 /// Layers of the cover image (clip `id`) in the snapshot `p`: blurred background if present, then
 /// the clip; each with position as a share of the picture area, UV section (crop), blurred
@@ -2066,6 +2063,22 @@ fn estimate_matches_a_real_1080p30_export() {
 
 /// Toast word of a finished export; `ui.tsv` has it as `Export finished ({} s)`
 pub(crate) const EXPORT_DONE: &str = "Export finished";
+
+/// After the last progress report of the final run (bar full, FFmpeg still writing the file) the
+/// export says so instead of a full bar with „0:00 left“; earlier stages never reach that point.
+#[test]
+fn finishing_state_after_the_last_progress_report() {
+    // stages before the final run end below the limit: sections, loudness measuring, first of two passes
+    for x in [0.96, cl_export::MEASURE_SHARE, 0.5, 0.99] {
+        assert!(!is_finishing(x), "{x}");
+    }
+    assert!(is_finishing(0.9996) && is_finishing(1.0));
+    assert_eq!(progress_text(false, true, None), None);
+    assert_eq!(progress_text(false, true, Some((2, 3))), None);
+    assert_eq!(progress_text(false, false, Some((2, 3))).as_deref(), Some("Exporting part 2 of 3 …"));
+    assert_eq!(progress_text(true, true, None).as_deref(), Some("Measuring loudness …"));
+    assert_eq!(cl_i18n::tr_in(cl_i18n::Lang::De, "Finishing file …"), "Datei wird fertiggestellt …");
+}
 
 /// Toast of a finished export (`group`: number of parts), translated by the app
 fn done_toast(group: Option<usize>, secs: f64) -> String {
@@ -2251,6 +2264,7 @@ fn queued(p: &Project, out: &Path) -> Queued {
 fn running(result: Option<Result<(), String>>) -> Running {
     Running {
         progress: Default::default(),
+        finishing: Default::default(),
         part: Default::default(),
         finished: Default::default(),
         job: Default::default(),

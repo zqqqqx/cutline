@@ -21,6 +21,30 @@
 
 **Behoben**
 
+## 0.28.0 – 2026-12-06
+
+### English
+
+**New**
+- **Update window at start.** When a new version is found at start, the update window opens once by itself. "Don't show again" turns this off, and Settings → Updates turns it back on.
+- **Voice-over with the play key.** While the voice-over window is open, the play key starts and stops the recording or cancels the countdown.
+
+**Improved**
+- **Pause at once.** The play key now pauses the moment you press it. Hold it to keep playing at double speed.
+- **Faster end of large exports.** MP4 and MOV files above about 4 GB are no longer copied a second time after encoding, and the export shows "Finishing file …" instead of a full bar that stands still.
+- **Error reports of one installation belong together.** A report now carries a random number made on your computer the first time one is sent, so the developer can see that several reports come from the same installation. It is no name and is derived from nothing on your computer; reports stay optional.
+
+### Deutsch
+
+**Neu**
+- **Update-Fenster beim Start.** Findet Cutline beim Start eine neue Version, öffnet sich das Update-Fenster einmal von selbst. „Nicht mehr anzeigen“ schaltet das ab, unter Einstellungen → Updates lässt es sich wieder einschalten.
+- **Sprachaufnahme mit der Abspieltaste.** Ist das Sprachaufnahme-Fenster offen, startet und beendet die Abspieltaste die Aufnahme oder bricht den Countdown ab.
+
+**Verbessert**
+- **Sofort pausieren.** Die Abspieltaste pausiert jetzt schon beim Drücken. Gedrückt halten spielt weiter mit doppelter Geschwindigkeit.
+- **Schnelleres Ende großer Exporte.** MP4- und MOV-Dateien über etwa 4 GB werden nach dem Kodieren nicht mehr ein zweites Mal kopiert, und der Export zeigt „Datei wird fertiggestellt …“ statt eines vollen Balkens, der stillsteht.
+- **Fehlerberichte einer Installation gehören zusammen.** Ein Bericht trägt jetzt eine Zufallsnummer, die beim ersten Senden auf deinem Computer entsteht. So sieht der Entwickler, dass mehrere Berichte von derselben Installation kommen. Sie ist kein Name und wird aus nichts auf deinem Computer abgeleitet; Berichte bleiben freiwillig.
+
 ## 0.27.1 – 2026-12-02
 
 ### English

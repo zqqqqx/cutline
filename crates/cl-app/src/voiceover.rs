@@ -9,6 +9,18 @@ use crate::theme::{self, icon};
 use crate::widgets::{self, Slider};
 
 impl App {
+    /// The round record button (also the play key while the window is open): stop the recording,
+    /// cancel the countdown or start
+    pub fn voiceover_button(&mut self) {
+        if self.voiceover.recorder.is_some() {
+            self.stop_voiceover();
+        } else if self.voiceover.countdown_until.is_some() {
+            self.voiceover.countdown_until = None;
+        } else {
+            self.start_voiceover();
+        }
+    }
+
     pub fn voiceover_window(&mut self, ctx: &egui::Context) {
         if !self.voiceover.open {
             return;
@@ -63,13 +75,7 @@ impl App {
                     }))
                     .clicked()
                 {
-                    if recording {
-                        self.stop_voiceover();
-                    } else if counting {
-                        self.voiceover.countdown_until = None;
-                    } else {
-                        self.start_voiceover();
-                    }
+                    self.voiceover_button();
                 }
                 ui.vertical(|ui| {
                     let (time, state) = if let Some(r) = &self.voiceover.recorder {
