@@ -160,8 +160,8 @@ Legend: ⏳ planned · 🔨 in progress · ✅ done
 - **Open project format** (JSON) plus FCPXML import; projects stay yours.
 - **Real font import** and a library you control (own stickers, sounds, presets).
 - **Scriptable**: MCP for assistants and scripts, plugins for services.
-- **Pro features without the pro price**: proxies, multicam, text-based editing, transparent
-  export, color spaces, loudness targets.
+- **Pro features without the pro price**: proxies, multicam, transparent export, color spaces,
+  loudness targets.
 - **Honest UI**: no upsell, shortcuts in every tooltip, translations checked by humans.
 
 ### 5.6 Later
