@@ -21,6 +21,18 @@
 
 **Behoben**
 
+## 0.28.2 – 2026-12-09
+
+### English
+
+**Fixed**
+- **HEVC export with AMD graphics.** Exporting H.265/HEVC with the AMD hardware encoder no longer fails right at the start. The colour information is still written correctly.
+
+### Deutsch
+
+**Behoben**
+- **HEVC-Export mit AMD-Grafik.** Der Export in H.265/HEVC mit dem AMD-Hardware-Encoder bricht nicht mehr gleich am Anfang ab. Die Farbangaben werden weiterhin richtig geschrieben.
+
 ## 0.28.1 – 2026-12-06
 
 ### English
