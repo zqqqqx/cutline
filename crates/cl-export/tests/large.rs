@@ -720,7 +720,9 @@ fn sections_hardware_encoders_concat() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let p = rich_project(dir.path());
+    let mut p = rich_project(dir.path());
+    // NVENC on RTX 50 refuses frames narrower than 145 px (H.264) / 129 px (HEVC); 128×72 fails to open
+    (p.settings.width, p.settings.height) = (320, 180);
     for e in hw {
         for codec in [cl_export::Codec::H264, cl_export::Codec::Hevc] {
             let mut s = ExportSettings::from_project(&p);

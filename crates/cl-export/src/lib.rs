@@ -741,7 +741,10 @@ fn color_args(s: &ExportSettings) -> Vec<String> {
         Codec::Hevc => "hevc_metadata",
         _ => return a,
     };
-    if matches!(s.encoder, Encoder::Qsv | Encoder::Amf | Encoder::Mf | Encoder::VideoToolbox) {
+    // hevc_amf: hevc_metadata cannot read its extradata (no VPS, FFmpeg 8.1 and 9.1), the encoder
+    // never opens; it writes the tags from the arguments above itself (measured)
+    let amf_hevc = s.encoder == Encoder::Amf && bsf == "hevc_metadata";
+    if matches!(s.encoder, Encoder::Qsv | Encoder::Amf | Encoder::Mf | Encoder::VideoToolbox) && !amf_hevc {
         a.extend(["-bsf:v".into(), format!("{bsf}=video_full_range_flag=0:colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1")]);
     }
     a
@@ -5269,7 +5272,8 @@ mod tests {
                     let a = video_args(&s);
                     assert!(a.windows(tags.len()).any(|w| w == tags), "{s:?}: {a:?}");
                     let bsf = a.iter().position(|x| x == "-bsf:v").map(|i| a[i + 1].clone());
-                    let needs = matches!(codec, Codec::H264 | Codec::Hevc) && matches!(encoder, Encoder::Qsv | Encoder::Amf | Encoder::Mf | Encoder::VideoToolbox);
+                    let needs = matches!(codec, Codec::H264 | Codec::Hevc) && matches!(encoder, Encoder::Qsv | Encoder::Amf | Encoder::Mf | Encoder::VideoToolbox)
+                        && !(encoder == Encoder::Amf && codec == Codec::Hevc);
                     assert_eq!(bsf.is_some(), needs, "{s:?}: {a:?}");
                     if let Some(b) = bsf {
                         assert!(b.starts_with(if codec == Codec::H264 { "h264_metadata=" } else { "hevc_metadata=" }) && b.ends_with(":matrix_coefficients=1"), "{b}");
