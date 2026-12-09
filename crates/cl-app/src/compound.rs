@@ -415,7 +415,12 @@ mod tests {
         }
         assert!(path.is_file());
         // a cleared cache renders again; undoing the compound stops that render
-        std::fs::remove_file(&path).unwrap();
+        // Windows: the thumbnail/waveform FFmpeg started by `compound_done` may still hold the file
+        let t0 = std::time::Instant::now();
+        while let Err(e) = std::fs::remove_file(&path) {
+            assert!(t0.elapsed().as_secs() < 10, "cache file stays locked: {e}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         app.presence.set(path.clone(), false);
         app.tick_compounds(&ctx);
         let key = format!("compound:{}", path.display());
