@@ -5,7 +5,7 @@ If you only want to use it, the [README](README.md) and the [guide](https://gith
 
 ## Build from source
 
-Requirements: a current stable Rust from [rustup](https://rustup.rs) (the Rust packaged by distributions such as Debian 13, 1.85, is too old), and FFmpeg 7 or newer plus FFprobe on your `PATH` (or set `CUTLINE_FFMPEG_DIR`). On Windows you also need the MSVC build tools; on Linux, the usual X11/Wayland and ALSA development packages.
+Requirements: a current stable Rust from [rustup](https://rustup.rs) (the Rust packaged by distributions such as Debian 13, 1.85, is too old), and FFmpeg 7 or newer plus FFprobe on your `PATH` (or set `CUTLINE_FFMPEG_DIR`). On Windows you also need the MSVC build tools. On Ubuntu/Debian, install `libasound2-dev libgtk-3-dev libxkbcommon-dev libwayland-dev` for the desktop build.
 
 ```bash
 cargo test --workspace
@@ -36,9 +36,10 @@ git config core.hooksPath .githooks
 
 | Variable | Purpose |
 |---|---|
-| `CUTLINE_HOME` | Data folder (fonts, plugins, settings); default `%APPDATA%\Cutline` |
-| `CUTLINE_MODELS` | Folder for AI models; default `CUTLINE_HOME/Models` |
+| `CUTLINE_HOME` | Data folder (fonts, plugins, settings); defaults to `%APPDATA%\Cutline` on Windows, `~/Library/Application Support/Cutline` on macOS, or `~/.local/share/cutline` on Linux |
+| `CUTLINE_MODELS` | Folder for AI models; default `CUTLINE_HOME/Models` (`Models` below the platform data folder above) |
 | `CUTLINE_FFMPEG_DIR` | Folder containing `ffmpeg` and `ffprobe` |
+| `CUTLINE_REQUIRE_TOOLS=1` | Make tests fail when FFmpeg, FFprobe or shell tools required by a test are unavailable, instead of skipping them; used by CI |
 | `CUTLINE_NO_UPDATE=1` | Don't check for updates on startup |
 | `CUTLINE_UI_SCALE`, `CUTLINE_WINDOW_SIZE`, `CUTLINE_WINDOW_POS`, `CUTLINE_MAXIMIZED=1` | Window and scale for testing |
 | `CUTLINE_MISSING_TR=file` | Debug builds: log UI strings that have no translation yet |
